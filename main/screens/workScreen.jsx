@@ -524,9 +524,9 @@ const ChapterInfoScreen = ({ route }) => {
   const [menuVisible, setMenuVisible] = useState(false);
   const [downloadMenuVisible, setDownloadMenuVisible] = useState(false);
   const [nativeDownloadModalVisible, setNativeDownloadModalVisible] =
+    useState(false);
   const [translatingMeta, setTranslatingMeta] = useState(false);
   const [metaZh, setMetaZh] = useState(null);
-    useState(false);
   const [nativeDownloadingFormat, setNativeDownloadingFormat] = useState(null);
   const [showDate, setShowDate] = useState(false);
   const [loadChapterRef, setLoadChapterRef] = useState(loadChapter);
