@@ -1,4 +1,6 @@
 // Service for fetching autocomplete suggestions from AO3
+// 【我方 ECH 接入点】经 ao3Transport（ECH fail-closed），不裸 fetch 直连。
+import { ao3Request } from '../ao3Transport';
 
 const AO3_BASE_URL = 'https://archiveofourown.org/autocomplete';
 
@@ -15,7 +17,7 @@ export const fetchAutocompleteSuggestions = async (type, term) => {
 
     try {
         const url = `${AO3_BASE_URL}/${type}?term=${encodeURIComponent(term)}`;
-        const response = await fetch(url, {
+        const response = await ao3Request(url, {
             method: 'GET',
             headers: {
                 'Accept': 'application/json',
