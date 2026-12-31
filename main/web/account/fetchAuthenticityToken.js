@@ -107,7 +107,8 @@ export async function fetchLoginFormFields() {
 
 export async function fetchKudoAuthenticityToken(workId) {
   try {
-    let html = await getUrl("http://archiveofourown.org/works/" + workId);
+    // 【我方 ECH 接入点】用 https：明文 http 会绕开 RN 工厂 ECH 改写直连 80 端口。
+    let html = await getUrl("https://archiveofourown.org/works/" + workId);
     html = html.replace("<br \\>", '');
 
     const doc = new DomParser().parseFromString(html, "text/html");

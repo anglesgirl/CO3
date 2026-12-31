@@ -46,10 +46,12 @@ class ReactNativeEchFactory : OkHttpClientFactory {
             )
             .addInterceptor { chain ->
                 val req = chain.request()
-                val url = req.url.toString()
-                val isAo3 = url.startsWith("https://archiveofourown.org") ||
-                    url.startsWith("https://www.archiveofourown.org")
-                if (!isAo3) {
+                // 【我方 ECH 接入点】按 host 判定（与 EchHosts / Go isProtectedHost
+                // 同口径：archiveofourown.org 及子域）。不再按 https 前缀字符串
+                // 匹配——那会漏掉 http:// 明文地址与非 www 子域、原样放行直连。
+                // host 命中即必须经本地代理（http/https 都改写到 127 回环，
+                // 由 Go 代理按原 host 以 ECH 重新发起）；代理不可用抛错 fail-closed。
+                if (!EchHosts.isProtected(req.url.host)) {
                     return@addInterceptor chain.proceed(req)
                 }
                 // 端口自愈：未启动或已失效（进程被杀后）→ 先拉起再改写；
@@ -61,10 +63,12 @@ class ReactNativeEchFactory : OkHttpClientFactory {
                 if (port == 0) {
                     throw IOException("ECH proxy unavailable; refusing direct AO3 request")
                 }
-                val base = "http://127.0.0.1:$port"
-                val rewritten = url
-                    .replaceFirst("https://www.archiveofourown.org", base)
-                    .replaceFirst("https://archiveofourown.org", base)
+                val original = req.url
+                val rewritten = original.newBuilder()
+                    .scheme("http")
+                    .host("127.0.0.1")
+                    .port(port)
+                    .build()
                 chain.proceed(req.newBuilder().url(rewritten).build())
             }
             .build()
