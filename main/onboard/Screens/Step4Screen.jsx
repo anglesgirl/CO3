@@ -1,5 +1,4 @@
 import {
-  Linking,
   ScrollView,
   StyleSheet,
   Text,
@@ -8,6 +7,7 @@ import {
 } from 'react-native';
 import Icon from 'react-native-vector-icons/MaterialIcons';
 import { useTranslation } from 'react-i18next';
+import { openEchBrowser } from '../../components/EchBrowser';
 
 const SUPPORT_ITEMS = [
   {
@@ -69,7 +69,7 @@ export default function Step4({ currentTheme, setScreen, onFinish }) {
                 </Text>
                 <TouchableOpacity
                   style={[styles.ctaButton, { backgroundColor: item.color }]}
-                  onPress={() => Linking.openURL(item.url)}
+                  onPress={() => openEchBrowser(item.url)}
                   activeOpacity={0.85}
                 >
                   <Icon name="open-in-new" size={14} color="#fff" />

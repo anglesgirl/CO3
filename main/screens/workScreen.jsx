@@ -46,7 +46,7 @@ import { WorkDescription } from '../components/WorkScreen/DescriptionComponent';
 import { useTranslation } from 'react-i18next';
 import { StackActions, useNavigation } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import InAppBrowser from 'react-native-inappbrowser-reborn';
+import { openEchBrowser } from '../components/EchBrowser';
 import CustomAlert from '../components/CustomAlert';
 
 const NATIVE_DOWNLOAD_FORMATS = ['azw3', 'epub', 'mobi', 'pdf', 'html'];
@@ -799,18 +799,7 @@ const ChapterInfoScreen = ({ route }) => {
   }, []);
 
   const handleOpenWebView = useCallback(() => {
-    InAppBrowser.open('https://archiveofourown.org/works/' + workId, {
-      // Android
-      showTitle: true,
-      toolbarColor: currentTheme.backgroundColor,
-      enableUrlBarHiding: true,
-      enableDefaultShare: true,
-      forceCloseOnRedirection: false,
-      // iOS
-      dismissButtonStyle: 'close',
-      preferredBarTintColor: currentTheme.backgroundColor,
-      preferredControlTintColor: 'white',
-    });
+    openEchBrowser('https://archiveofourown.org/works/' + workId);
     }, [workId]);
 
   const handleBookmark = async () => {

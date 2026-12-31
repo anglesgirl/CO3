@@ -17,7 +17,7 @@ import { fetchUserWorks } from '../../web/user/userWorks';
 import EmptyState from '../../components/History/Empty';
 import { useNavigation } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import InAppBrowser from 'react-native-inappbrowser-reborn';
+import { openEchBrowser } from '../../components/EchBrowser';
 
 export default function UserWorkScreen({ route }) {
   const [bookmarks, setBookmarks] = useState([]);
@@ -172,34 +172,9 @@ export default function UserWorkScreen({ route }) {
         style={{ marginLeft: 'auto' }}
         onPress={() => {
           username
-            ? InAppBrowser.open(`https://archiveofourown.org/users/${username}/works`, {
-              // Android
-              showTitle: true,
-              toolbarColor: currentTheme.backgroundColor,
-              enableUrlBarHiding: true,
-              enableDefaultShare: true,
-              forceCloseOnRedirection: false,
-              // iOS
-              dismissButtonStyle: 'close',
-              preferredBarTintColor: currentTheme.backgroundColor,
-              preferredControlTintColor: 'white',
-            })
+            ? openEchBrowser(`https://archiveofourown.org/users/${username}/works`)
             : getUsername().then(usrname => {
-              InAppBrowser.open(
-                `https://archiveofourown.org/users/${usrname}/works`,
-                {
-                  // Android
-                  showTitle: true,
-                  toolbarColor: currentTheme.backgroundColor,
-                  enableUrlBarHiding: true,
-                  enableDefaultShare: true,
-                  forceCloseOnRedirection: false,
-                  // iOS
-                  dismissButtonStyle: 'close',
-                  preferredBarTintColor: currentTheme.backgroundColor,
-                  preferredControlTintColor: 'white',
-                },
-              );
+              openEchBrowser(`https://archiveofourown.org/users/${usrname}/works`);
             });
         }}
       >

@@ -18,7 +18,7 @@ import EmptyState from '../../components/History/Empty';
 import { useTranslation } from 'react-i18next';
 import { useNavigation } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import InAppBrowser from 'react-native-inappbrowser-reborn';
+import { openEchBrowser } from '../../components/EchBrowser';
 
 export default function BookmarksScreen({ route }) {
   const {
@@ -191,34 +191,9 @@ export default function BookmarksScreen({ route }) {
         style={{ marginLeft: 'auto' }}
         onPress={() => {
           username
-            ? InAppBrowser.open(`https://archiveofourown.org/users/${username}/bookmarks`, {
-              // Android
-              showTitle: true,
-              toolbarColor: currentTheme.backgroundColor,
-              enableUrlBarHiding: true,
-              enableDefaultShare: true,
-              forceCloseOnRedirection: false,
-              // iOS
-              dismissButtonStyle: 'close',
-              preferredBarTintColor: currentTheme.backgroundColor,
-              preferredControlTintColor: 'white',
-            })
+            ? openEchBrowser(`https://archiveofourown.org/users/${username}/bookmarks`)
         : getUsername().then(usrname => {
-              InAppBrowser.open(
-                `https://archiveofourown.org/users/${usrname}/bookmarks`,
-                {
-                  // Android
-                  showTitle: true,
-                  toolbarColor: currentTheme.backgroundColor,
-                  enableUrlBarHiding: true,
-                  enableDefaultShare: true,
-                  forceCloseOnRedirection: false,
-                  // iOS
-                  dismissButtonStyle: 'close',
-                  preferredBarTintColor: currentTheme.backgroundColor,
-                  preferredControlTintColor: 'white',
-                },
-              );
+              openEchBrowser(`https://archiveofourown.org/users/${usrname}/bookmarks`);
             });
         }}
       >

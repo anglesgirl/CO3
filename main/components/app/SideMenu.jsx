@@ -13,6 +13,7 @@ import {
 import Icon from 'react-native-vector-icons/MaterialIcons';
 import { co3Version } from '../../constant';
 import { useTranslation } from 'react-i18next';
+import { openEchBrowser } from '../EchBrowser';
 
 const SideMenu = ({
   isOpen,
@@ -350,7 +351,7 @@ const SideMenu = ({
                       { backgroundColor: '#22c55e' },
                     ]}
                     onPress={() =>
-                      Linking.openURL('https://archiveofourown.org/donate')
+                      openEchBrowser('https://archiveofourown.org/donate')
                     }
                   >
                     <Text style={styles.supportButtonText}>AO3</Text>
