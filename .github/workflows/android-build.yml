@@ -38,7 +38,10 @@ jobs:
           cache: 'npm'
 
       - name: Install NPM dependencies
-        run: npm ci
+        # 上游 RC2 的 package-lock.json 与 package.json 不同步
+        # （缺 react-native-worklets/typescript 条目），单独 npm ci 会失败，
+        # 故与上游 android-build.yml 一样先 npm i 补齐锁文件再 npm ci。
+        run: npm i && npm ci
 
       - name: Setup Java
         uses: actions/setup-java@v4
