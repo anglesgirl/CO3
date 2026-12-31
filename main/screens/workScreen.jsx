@@ -7,7 +7,10 @@ import React, {
 } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   DeviceEventEmitter,
+  NativeModules,
+  Platform,
   FlatList,
   Linking,
   Modal,
@@ -33,6 +36,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import CategorySelectionModal from '../components/WorkScreen/CategorySelectionModal';
 import { markForLater } from '../web/other/markedLater';
 import Toast from 'react-native-toast-message';
+import { setTranslateEngine } from '../web/translate/settings';
+import { translateTextsSmart } from '../web/translate/bilingual';
 import { bookmark } from '../web/other/bookmarks';
 import { normalizeWorkData } from '../storage/dao/WorkDAO';
 import { getJsonSettings } from '../storage/jsonSettings';
@@ -55,7 +60,7 @@ const ITEM_HEIGHT_COMPACT = 56;
 const ITEM_HEIGHT_EXPANDED = 72;
 
 const ChapterItem = React.memo(
-  ({ chapter, index, currentTheme, onPress, showDate }) => {
+  ({ chapter, index, currentTheme, onPress, showDate, nameZh }) => {
     const { t } = useTranslation();
     const [isInQueue, setIsInQueue] = useState(false);
     const [hasFailed, setHasFailed] = useState(false);
@@ -256,7 +261,7 @@ const ChapterItem = React.memo(
               },
             ]}
           >
-            {chapter.name || `Chapter ${index + 1}`}
+            {nameZh || chapter.name || `Chapter ${index + 1}`}
           </Text>
           {showDate && (
             <Text
@@ -519,6 +524,8 @@ const ChapterInfoScreen = ({ route }) => {
   const [menuVisible, setMenuVisible] = useState(false);
   const [downloadMenuVisible, setDownloadMenuVisible] = useState(false);
   const [nativeDownloadModalVisible, setNativeDownloadModalVisible] =
+  const [translatingMeta, setTranslatingMeta] = useState(false);
+  const [metaZh, setMetaZh] = useState(null);
     useState(false);
   const [nativeDownloadingFormat, setNativeDownloadingFormat] = useState(null);
   const [showDate, setShowDate] = useState(false);
@@ -535,6 +542,104 @@ const ChapterInfoScreen = ({ route }) => {
       bottomOffset: 80,
     });
   };
+  /** 简介/标题/章节名翻纯中文（后台跑，不挡页面） */
+  const translateWorkMeta = async workData => {
+    try {
+      // 按钮是**显式操作**：不受 translateMode（正文自动翻译开关）影响，
+      // 否则设置里 mode=off 时点按钮会毫无反应。
+      if (!workData) return;
+      const strip = s =>
+        String(s || '')
+          .replace(/<br\s*\/?>/gi, '\n')
+          .replace(/<[^>]+>/g, '')
+          .replace(/&nbsp;/g, ' ')
+          .trim();
+      const items = [];
+      const map = [];
+      const push = (kind, key, text) => {
+        const t = strip(text);
+        if (t) {
+          map.push({ kind, key });
+          items.push(t);
+        }
+      };
+      push('title', 'title', workData.title);
+      push('desc', 'desc', workData.description);
+      (workData.chapters || []).forEach(c => push('chapter', String(c.id), c.name));
+      if (items.length === 0) return;
+      setTranslatingMeta(true);
+      const out = await translateTextsSmart(items);
+      const meta = { chapterNames: {} };
+      map.forEach((m, i) => {
+        if (m.kind === 'title') meta.title = out[i];
+        else if (m.kind === 'desc') {
+          meta.description = out[i];
+          meta.descriptionHTML = `<p>${out[i].replace(/\n/g, '</p><p>')}</p>`;
+        } else meta.chapterNames[m.key] = out[i];
+      });
+      setMetaZh(meta);
+    } catch (e) {
+      console.log(`简介翻译失败，显示原文：${e.message}`);
+    } finally {
+      setTranslatingMeta(false);
+    }
+  };
+
+  /**
+   * 顶部翻译按钮 —— 短按：翻译本页（标题 / 简介 / 章节名），译文追加在原文下方。
+   * 已有译文时再按一次恢复原文（可来回切）。
+   */
+  const handleTranslatePress = () => {
+    if (translatingMeta) return;
+    if (metaZh) {
+      setMetaZh(null);
+      return;
+    }
+    translateWorkMeta(work);
+  };
+
+  /**
+   * 长按同一按钮 —— 选择翻译引擎（在线机翻 / 本机 AI），选完立刻用该引擎翻一次。
+   * 就地切换可以省掉"跑设置页改引擎再回来"的来回。
+   */
+  const handleTranslateLongPress = () => {
+    if (translatingMeta) return;
+    // 「本机 AI」需要有原生 Hymt 模块（Android 用官方 libai-chat.so，iOS 用自编的
+    // llama.cpp + Metal）。这里用**运行时检测**而不是写死平台判断：哪个平台缺实现
+    // 就不显示（避免用户点完拿到"本机模块不可用"这种误导提示），补齐后自动出现。
+    const engineOptions = [
+      {
+        text: t('screen_preferences_translate_engine_auto'),
+        onPress: () => runTranslateWithEngine('auto'),
+      },
+    ];
+    if (NativeModules.Hymt) {
+      engineOptions.push({
+        text: t('screen_preferences_translate_engine_device'),
+        onPress: () => runTranslateWithEngine('device'),
+      });
+    }
+    engineOptions.push({ text: t('common_cancel'), style: 'cancel' });
+
+    Alert.alert(
+      t('screen_preferences_translate_engine'),
+      t(
+        Platform.OS === 'ios'
+          ? 'screen_preferences_translate_hint_ios'
+          : 'screen_preferences_translate_hint',
+      ),
+      engineOptions,
+    );
+  };
+
+  const runTranslateWithEngine = async engine => {
+    try {
+      await setTranslateEngine(engine);
+    } catch (_) {}
+    setMetaZh(null);
+    translateWorkMeta(work);
+  };
+
   useEffect(() => {
     loadCategories();
     getJsonSettings().then(settings => {
@@ -848,9 +953,9 @@ const ChapterInfoScreen = ({ route }) => {
 
         const initialChapterData = {
           workId: workId,
-          workTitle: work.title,
+          workTitle: metaZh?.title || work.title,
           chapterId: chapter.id,
-          chapterTitle: chapter.name,
+          chapterTitle: metaZh?.chapterNames?.[chapter.id] || chapter.name,
           htmlContent: chapterContent,
           chapterIndex: originalIndex,
           hasNextChapter: originalIndex < chapters.length - 1,
@@ -859,7 +964,7 @@ const ChapterInfoScreen = ({ route }) => {
 
         const chapterListForNav = chapters.map(c => ({
           id: c.id,
-          title: c.name,
+          title: metaZh?.chapterNames?.[c.id] || c.name,
         }));
 
         await navigation.push('Reader', {
@@ -1297,9 +1402,10 @@ const ChapterInfoScreen = ({ route }) => {
         currentTheme={currentTheme}
         onPress={() => handleChapterPress(item, item.originalIndex)}
         showDate={showDate}
+        nameZh={metaZh?.chapterNames?.[item.id]}
       />
     ),
-    [currentTheme, handleChapterPress, chapterProgress, showDate, workId],
+    [currentTheme, handleChapterPress, chapterProgress, showDate, workId, metaZh],
   );
 
   const getItemLayout = useCallback(
@@ -1314,8 +1420,15 @@ const ChapterInfoScreen = ({ route }) => {
     () => (
       <View style={styles.workInfo}>
         <Text style={[styles.workTitle, { color: currentTheme.textColor }]}>
-          {work?.title}
+          {metaZh?.title || work?.title}
         </Text>
+        {translatingMeta && (
+          <Text
+            style={{ color: currentTheme.secondaryTextColor, fontSize: 12 }}
+          >
+            {t('screen_work_translating_meta')}
+          </Text>
+        )}
         <TouchableOpacity
           onPress={() => {
             navigation.push('User', {
@@ -1345,7 +1458,16 @@ const ChapterInfoScreen = ({ route }) => {
 
         {renderActionButtons()}
         <WorkDescription
-          work={work}
+          work={
+            metaZh
+              ? {
+                  ...work,
+                  description: metaZh.description || work.description,
+                  descriptionHTML:
+                    metaZh.descriptionHTML || work.descriptionHTML,
+                }
+              : work
+          }
           currentTheme={currentTheme}
           jsonSettings={jsonSettings}
         />
@@ -1382,6 +1504,8 @@ const ChapterInfoScreen = ({ route }) => {
       likeLoading,
       setScreens,
       t,
+      metaZh,
+      translatingMeta,
     ],
   );
 
@@ -1664,8 +1788,24 @@ const ChapterInfoScreen = ({ route }) => {
           style={[styles.headerTitle, { color: currentTheme.textColor }]}
           numberOfLines={1}
         >
-          {work.title}
+          {metaZh?.title || work.title}
         </Text>
+        <TouchableOpacity
+          onPress={handleTranslatePress}
+          onLongPress={handleTranslateLongPress}
+          delayLongPress={350}
+          style={styles.menuButton}
+        >
+          {translatingMeta ? (
+            <ActivityIndicator size="small" color={currentTheme.primaryColor} />
+          ) : (
+            <Icon
+              name="translate"
+              size={24}
+              color={metaZh ? currentTheme.primaryColor : currentTheme.iconColor}
+            />
+          )}
+        </TouchableOpacity>
         <TouchableOpacity
           onPress={() => setDownloadMenuVisible(true)}
           style={styles.menuButton}

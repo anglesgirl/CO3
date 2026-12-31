@@ -61,6 +61,27 @@ jobs:
         env:
           ANDROID_HOME: /usr/local/lib/android/sdk
 
+      # 【我方翻译接入点】本机 AI 翻译（HymtModule）依赖官方 Hy-MT Demo APK 里的
+      # 预编译 .so（libai-chat.so 等）。JNI 符号与官方 libai-chat.so 绑定，
+      # 仓库里不存二进制、由 CI 下载解包到 jniLibs/arm64-v8a。
+      # 下载失败时构建继续（无 .so 时端侧翻译不可用，在线机翻仍可走）。
+      - name: Fetch official HyMT prebuilt libs (from official Demo APK)
+        continue-on-error: true
+        run: |
+          curl -sL --retry 3 --max-time 300 -A "Mozilla/5.0" -o /tmp/hymt-demo.apk \
+            "https://modelscope.cn/models/AngelSlim/Hy-MT1.5-1.8B-1.25bit-GGUF/resolve/master/Hy-MT-demo.apk"
+          ls -la /tmp/hymt-demo.apk
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cd /tmp && unzip -o -j hymt-demo.apk \
+            "lib/arm64-v8a/libai-chat.so" \
+            "lib/arm64-v8a/libllama.so" \
+            "lib/arm64-v8a/libggml.so" \
+            "lib/arm64-v8a/libggml-base.so" \
+            "lib/arm64-v8a/libggml-cpu-android_*.so" \
+            "lib/arm64-v8a/libomp.so" \
+            -d "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
+          ls -la "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:

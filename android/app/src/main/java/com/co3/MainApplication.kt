@@ -23,6 +23,7 @@ class MainApplication : Application(), ReactApplication {
                 // 页面地址改写到 127.0.0.1 本地 Go 代理、子请求拦截、登录桥。
                 // 同步上游时保留这一行即可（见 docs/UPSTREAM-SYNC.md）。
                 add(com.co3.ech.EchWebViewPackage())
+                add(com.co3.hymt.HymtPackage())
                 // 【我方 ECH 接入点】CookieManager 桥 + 诊断桥（匿名包，不侵入上游模块注册方式）。
                 add(object : ReactPackage {
                     override fun createNativeModules(reactContext: com.facebook.react.bridge.ReactApplicationContext) = listOf<com.facebook.react.bridge.NativeModule>(

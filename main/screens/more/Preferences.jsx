@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
+  NativeModules,
   ScrollView,
   StyleSheet,
   Switch,
@@ -29,6 +30,18 @@ import {
 import { useNavigation } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import {
+  getTranslateMode,
+  setTranslateMode,
+  getTranslateEngine,
+  setTranslateEngine,
+} from '../../web/translate/settings';
+import {
+  DEVICE_MODELS,
+  DEFAULT_DEVICE_MODEL,
+  modelExists,
+  downloadModel,
+} from '../../web/translate/deviceModel';
 
 const PreferencesScreen = ({ route }) => {
   const {
@@ -63,6 +76,12 @@ const PreferencesScreen = ({ route }) => {
     useState('default');
   const [showChapterDate, setShowChapterDate] = useState(false);
   const [compactNotifications, setCompactNotifications] = useState(false);
+  const [translateMode, setTranslateModeState] = useState('off');
+  const [translateEngine, setTranslateEngineState] = useState('auto');
+  const [deviceModel, setDeviceModelState] = useState(DEFAULT_DEVICE_MODEL);
+  const [hasDeviceModel, setHasDeviceModel] = useState(false);
+  const [dlProgress, setDlProgress] = useState(-1);
+  const [testingDevice, setTestingDevice] = useState(false);
   const [updateTime, setUpdateTime] = useState(1440);
   const [updateRestriction, setUpdateRestriction] = useState(3);
   const [categories, setCategories] = useState();
@@ -78,6 +97,9 @@ const PreferencesScreen = ({ route }) => {
 
   const loadSettings = async () => {
     try {
+      setTranslateModeState(await getTranslateMode());
+      setTranslateEngineState(await getTranslateEngine());
+      setHasDeviceModel(await modelExists(NativeModules, DEFAULT_DEVICE_MODEL));
       // Load Database Settings (Appearance)
       const dbSettings = await settingsDAO.getSettings();
       if (dbSettings) {
@@ -276,6 +298,55 @@ const PreferencesScreen = ({ route }) => {
     await changeLanguage(lng);
   };
 
+  const handleTranslateModeChange = async value => {
+    setTranslateModeState(value);
+    await setTranslateMode(value);
+  };
+
+  const handleTranslateEngineChange = async value => {
+    setTranslateEngineState(value);
+    await setTranslateEngine(value);
+  };
+
+  /** 切换模型：重新判断「当前这个模型」是否已下载（修「两个都显示就绪」）。 */
+  const handleDeviceModelChange = async which => {
+    setDeviceModelState(which);
+    setHasDeviceModel(await modelExists(NativeModules, which));
+  };
+
+  const handleDeviceModelDownload = async () => {
+    try {
+      setDlProgress(0);
+      await downloadModel(NativeModules, deviceModel, p => setDlProgress(p));
+      setHasDeviceModel(true);
+      setDlProgress(1);
+    } catch (e) {
+      setDlProgress(-1);
+      Alert.alert(t('general_error'), e.message);
+    }
+  };
+
+  /** 快速自检：翻译一句话，返回耗时与译文（诊断端侧推理是否工作）。 */
+  const handleDeviceTest = async () => {
+    setTestingDevice(true);
+    try {
+      const { translateDevice } = require('../../web/translate/deviceTranslate');
+      const t0 = Date.now();
+      const out = await translateDevice([
+        'Hello, nice to meet you. This is a test of on-device translation.',
+      ]);
+      const secs = ((Date.now() - t0) / 1000).toFixed(1);
+      Alert.alert(
+        t('screen_preferences_translate_test_ok'),
+        `${t('screen_preferences_translate_test_cost')}${secs}s\n\n${out[0] || '(空)'}`,
+      );
+    } catch (e) {
+      Alert.alert(t('screen_preferences_translate_test_fail'), e.message);
+    } finally {
+      setTestingDevice(false);
+    }
+  };
+
   const handleRestartOnboarding = () => {
     Alert.alert(
       t('screen_preferences_onboarding_title'),
@@ -472,6 +543,140 @@ const PreferencesScreen = ({ route }) => {
                 />
               ))}
             </CustomDropdown>
+          </View>
+        </View>
+
+        {/* TRANSLATE SETTINGS */}
+        <View
+          style={[
+            styles.section,
+            { borderBottomColor: activeTheme.borderColor },
+          ]}
+        >
+          <View style={styles.sectionHeader}>
+            <Icon name="translate" size={20} color={activeTheme.iconColor} />
+            <Text
+              style={[{ color: activeTheme.textColor }, styles.sectionTitle]}
+            >
+              {t('screen_preferences_title_translate')}
+            </Text>
+          </View>
+
+          <View style={[styles.settingItem, { borderBottomWidth: 0 }]}>
+            <Text
+              style={[{ color: activeTheme.textColor }, styles.settingText]}
+            >
+              {t('screen_preferences_translate_mode')}
+            </Text>
+            <CustomDropdown
+              selectedValue={translateMode}
+              onValueChange={handleTranslateModeChange}
+              theme={activeTheme}
+              style={{ marginTop: 8 }}
+            >
+              <CustomDropdown.Item
+                label={t('screen_preferences_translate_mode_off')}
+                value="off"
+              />
+              <CustomDropdown.Item
+                label={t('screen_preferences_translate_mode_bilingual')}
+                value="bilingual"
+              />
+              <CustomDropdown.Item
+                label={t('screen_preferences_translate_mode_translated')}
+                value="translated"
+              />
+            </CustomDropdown>
+            <Text
+              style={[
+                { color: activeTheme.secondaryTextColor },
+                styles.settingHint,
+              ]}
+            >
+              {t('screen_preferences_translate_hint')}
+            </Text>
+
+            <Text
+              style={[
+                { color: activeTheme.textColor },
+                styles.settingText,
+                { marginTop: 12 },
+              ]}
+            >
+              {t('screen_preferences_translate_engine')}
+            </Text>
+            <CustomDropdown
+              selectedValue={translateEngine}
+              onValueChange={handleTranslateEngineChange}
+              theme={activeTheme}
+              style={{ marginTop: 8 }}
+            >
+              <CustomDropdown.Item
+                label={t('screen_preferences_translate_engine_auto')}
+                value="auto"
+              />
+              
+              {/* 「本机 AI」需要原生 Hymt 模块；缺实现时整项不显示 */}
+              {!!NativeModules.Hymt && (
+                <CustomDropdown.Item
+                  label={t('screen_preferences_translate_engine_device')}
+                  value="device"
+                />
+              )}
+            </CustomDropdown>
+            {translateEngine === 'device' && (
+              <View style={{ marginTop: 12 }}>
+                <CustomDropdown
+                  selectedValue={deviceModel}
+                  onValueChange={handleDeviceModelChange}
+                  theme={activeTheme}
+                  style={{ marginTop: 8 }}
+                >
+                  {Object.entries(DEVICE_MODELS).map(([key, spec]) => (
+                    <CustomDropdown.Item
+                      key={key}
+                      label={spec.label}
+                      value={key}
+                    />
+                  ))}
+                </CustomDropdown>
+                <TouchableOpacity
+                  onPress={handleDeviceModelDownload}
+                  style={[
+                    styles.downloadButton,
+                    { backgroundColor: activeTheme.primaryColor, marginTop: 8 },
+                  ]}
+                >
+                  <Text style={{ color: '#fff' }}>
+                    {hasDeviceModel
+                      ? t('screen_preferences_translate_model_ready')
+                      : dlProgress >= 0
+                        ? `${t('screen_preferences_translate_downloading')} ${Math.round(dlProgress * 100)}%`
+                        : t('screen_preferences_translate_download')}
+                  </Text>
+                </TouchableOpacity>
+                {hasDeviceModel && (
+                  <TouchableOpacity
+                    onPress={handleDeviceTest}
+                    disabled={testingDevice}
+                    style={[
+                      styles.downloadButton,
+                      {
+                        backgroundColor: activeTheme.borderColor,
+                        marginTop: 8,
+                        opacity: testingDevice ? 0.6 : 1,
+                      },
+                    ]}
+                  >
+                    <Text style={{ color: activeTheme.textColor }}>
+                      {testingDevice
+                        ? t('screen_preferences_translate_testing')
+                        : t('screen_preferences_translate_test')}
+                    </Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            )}
           </View>
         </View>
 
@@ -1136,6 +1341,16 @@ const styles = StyleSheet.create({
   settingText: {
     fontSize: 16,
     marginBottom: 12,
+  },
+  settingHint: {
+    fontSize: 13,
+    marginTop: 8,
+  },
+  downloadButton: {
+    paddingVertical: 10,
+    paddingHorizontal: 16,
+    borderRadius: 8,
+    alignItems: 'center',
   },
   switchContainer: {
     flexDirection: 'row',

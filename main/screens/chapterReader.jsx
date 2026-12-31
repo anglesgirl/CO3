@@ -3,6 +3,8 @@ import {
   Animated,
   Linking,
   Modal,
+  NativeEventEmitter,
+  NativeModules,
   Platform,
   StatusBar,
   StyleSheet,
@@ -20,11 +22,151 @@ import { getJsonSettings } from '../storage/jsonSettings';
 import Toast from 'react-native-toast-message';
 import { useTranslation } from 'react-i18next';
 import { openEchBrowser } from '../components/EchBrowser';
+import {
+  looksBrokenZh,
+  hymtInit,
+  takeTranslationTurn,
+  isCurrentTurn,
+  cancelDeviceTranslation,
+} from '../web/translate/deviceTranslate';
+import { diagEvent } from '../utils/diag';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useNavigation } from '@react-navigation/native';
 
 const PULL_THRESHOLD = 150;
 const PROGRESS_SAVE_DEBOUNCE = 1000;
+// ---- 本页翻译用注入脚本 ----
+// 从已渲染的 DOM 提取段落（保证与屏幕上的段一一对应），并打上序号，
+// 后续译文就按这个序号插到对应段落下方。
+//
+// 注意：AO3 原文里本来就有**空的 <p>**，必须跳过 —— 否则会给它们也插占位符，
+// 看起来就是凭空多出来的空行。同时返回**真实 DOM 索引**，因为跳过空段后
+// 数组下标不再等于 DOM 序号，用下标会让译文插错位置。
+const EXTRACT_SEGS_JS = `
+(function(){
+  try {
+    // 【关键修复】排除我们自己注入的译文节点：重进/重翻时它们还在 DOM 里，
+    // 不排除就会被当成原文抓去翻译——中文当源文再翻一次，又写回错位，
+    // 就是截图里那种中法混杂、原文重复。排除后多次提取结果完全一致。
+    var ps = Array.prototype.slice.call(document.querySelectorAll('p:not(.co3-trans)'));
+    var items = [];
+    var idxs = [];
+    for (var i = 0; i < ps.length; i++) {
+      var t = (ps[i].textContent || '').trim();
+      if (!t) continue;               // 跳过空段落，避免凭空多出空行
+      ps[i].setAttribute('data-co3seg', String(i));
+      items.push(t);
+      idxs.push(i);
+    }
+    if (window.ReactNativeWebView) {
+      window.ReactNativeWebView.postMessage(
+        JSON.stringify({ type: 'co3_segments', items: items, idxs: idxs })
+      );
+    }
+  } catch (e) {}
+})();
+true;`;
+
+/** 移除某段的译文节点（该段翻译失败时用，避免留下空节点/占位 "…"）。 */
+const removeTransJs = (i) => `
+(function(){
+  var el = document.querySelector('[data-co3seg="${i}"]');
+  if (!el || !el.parentNode) return;
+  var t = el.parentNode.querySelector('.co3-trans[data-for="${i}"]');
+  if (t && t.parentNode) t.parentNode.removeChild(t);
+})();`;
+
+// 【不再按长度切块（2026-09-11 用户明确要求）】
+// 原先为了"避免长时间静默"会把长段落按句读切成 <=320 字符的块分别翻译。
+// 但切块会**切断上下文**（指代、语气、承接关系都断），用户原话：
+// "强行切开容易翻译错乱"。
+// 现在改为：**整段一次翻译**；静默期间该段显示 ⌛，用户据此可知"正在翻译，不是卡死"。
+// 取舍：长段落要等十几秒，但译文质量优先。
+const splitLongText = (text) => [String(text || '')];
+
+// 翻译前：给每段在**下方留出空位**（占位符），用户立刻能看到"这里会出译文"，
+// 而不是盯着没有变化的原文干等。
+// 参数是**真实 DOM 序号数组**（已跳过空段落），避免给空段插空行。
+const placeholdersJs = (idxs) => `
+(function(){
+  var list = ${JSON.stringify(idxs)};
+  for (var k = 0; k < list.length; k++) {
+    var i = list[k];
+    var el = document.querySelector('[data-co3seg="' + i + '"]');
+    if (!el || !el.parentNode) continue;
+    var old = el.parentNode.querySelector('.co3-trans[data-for="' + i + '"]');
+    if (old) {
+      // 【绝不能重置已有译文】本脚本可能被再次执行（重进页面/重跑翻译）。
+      // 若该段已有正式译文（非 pending，且不是占位符号），必须原样保留 ——
+      // 否则表现为"翻到后面时，前面翻好的段落突然变回占位"。
+      var oc = String(old.className || '');
+      var ot = String(old.textContent || '').trim();
+      if (oc.indexOf('co3-pending') < 0 && ot && ot !== '⌛' && ot !== '…') continue;
+      if (old.parentNode) old.parentNode.removeChild(old);
+    }
+    var d = document.createElement('p');
+    d.className = 'co3-trans co3-pending';
+    d.setAttribute('data-for', String(i));
+    d.textContent = '⌛';
+    el.parentNode.insertBefore(d, el.nextSibling);
+  }
+})();`;
+
+/**
+ * 把某段标记为"正在翻译"：占位显示 ⌛。
+ * 已有正式译文的段落不受影响（不会退回占位）。
+ */
+const setSegmentPendingJs = (i) => `
+(function(){
+  var el = document.querySelector('[data-co3seg="${i}"]');
+  if (!el || !el.parentNode) return;
+  var t = el.parentNode.querySelector('.co3-trans[data-for="${i}"]');
+  if (t) {
+    var oc = String(t.className || '');
+    var ot = String(t.textContent || '').trim();
+    if (oc.indexOf('co3-pending') < 0 && ot && ot !== '⌛' && ot !== '…') return;
+  }
+  if (!t) {
+    t = document.createElement('p');
+    t.setAttribute('data-for', '${i}');
+    el.parentNode.insertBefore(t, el.nextSibling);
+  }
+  t.className = 'co3-trans co3-pending';
+  t.textContent = '⌛';
+})();`;
+
+/**
+ * 把第 i 段的译文**就地更新**（流式：每批 token 到达都覆盖同一个节点，
+ * 表现为"边翻边写"）。pending=true 保留未完成样式。
+ */
+const updateTransJs = (i, text, pending) => `
+(function(){
+  var el = document.querySelector('[data-co3seg="${i}"]');
+  if (!el || !el.parentNode) return;
+  var t = el.parentNode.querySelector('.co3-trans[data-for="${i}"]');
+  if (!t) {
+    t = document.createElement('p');
+    t.className = 'co3-trans';
+    t.setAttribute('data-for', '${i}');
+    el.parentNode.insertBefore(t, el.nextSibling);
+  }
+  t.className = 'co3-trans${pending ? ' co3-pending' : ''}';
+  t.textContent = ${JSON.stringify(String(text == null ? '' : text))};
+})();`;
+
+// 单块流式翻译超时（兜底防真楔死；正常慢不误杀）：超时即抛，由调用方按取消/失败处理。
+// 原生单次调用停不掉，超时只能让 JS 不再死等，finally 照常清状态，按钮和进度永不卡死。
+const STREAM_TIMEOUT_MS = 180000;
+function streamWithTimeout(promise, ms = STREAM_TIMEOUT_MS) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('stream timeout')), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 
 const PullIndicator = ({ progress, theme }) => {
   const size = 60;
@@ -105,6 +247,19 @@ const ChapterReader = ({
 
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const webViewRef = useRef(null);
+  // 本页翻译状态：原文保留，译文逐段追加在下方
+  const [translating, setTranslating] = useState(false);
+  const [translated, setTranslated] = useState(false);
+  // 翻译进度 {done,total}；null 表示未在翻译。用于驱动顶部进度提示
+  const [translateProgress, setTranslateProgress] = useState(null);
+  const translatingRef = useRef(false);
+  // 用户主动离开本页（返回 / 切章）时置位：
+  // ① 之后的失败**不算"翻译失败"**（原实现会误报，用户实测反馈"主动退出不该提示失败"）；
+  // ② 停止继续往（可能已卸载的）WebView 注入译文。
+  const translateCancelledRef = useRef(false);
+  // 分块翻译时的前缀累积：{ DOM序号: 已翻完的块 }，使同一段的后续块接在已有译文后面
+  const segmentPrefixRef = useRef({});
+  const pendingSegsRef = useRef(null);
   const progressSaveTimeoutRef = useRef(null);
   const lastSavedProgressRef = useRef(0);
 
@@ -325,6 +480,17 @@ const ChapterReader = ({
             console.log("WebView reported ready.");
             setWebViewReady(true);
             break;
+          case 'co3_segments': {
+            // 段落提取回传（本页翻译第一步）：
+            // items = 段落文本，idxs = 各自在 DOM 里的真实序号（已跳过空段）
+            if (pendingSegsRef.current) {
+              pendingSegsRef.current({
+                items: Array.isArray(data.items) ? data.items : [],
+                idxs: Array.isArray(data.idxs) ? data.idxs : [],
+              });
+            }
+            break;
+          }
           case 'scroll': {
             const { progress } = data;
             setScrollProgress(progress);
@@ -385,6 +551,258 @@ const ChapterReader = ({
       progressDAO,
     ]
   );
+
+  // 用户离开本页（返回 / 切章）即标记取消。
+  // chapterID 变化会先跑清理函数（视为"离开当前章"），组件卸载同理。
+  useEffect(() => {
+    translateCancelledRef.current = false;
+    return () => {
+      translateCancelledRef.current = true;
+      // 把跑道让出来：进行中的原生调用结束后不再续发，其它文章立即可用引擎
+      try {
+        cancelDeviceTranslation();
+      } catch {}
+    };
+  }, [chapterID]);
+
+  const handleTranslate = useCallback(async () => {
+    if (!webViewRef.current || translatingRef.current) return;
+    translatingRef.current = true;
+    setTranslating(true);
+    // 抢占跑道：之前没跑完的翻译（本页或别页）到此为止，不再续发新请求
+    const myTurn = await takeTranslationTurn();
+    const alive = () => isCurrentTurn(myTurn) && !translateCancelledRef.current;
+    // 点翻译后立刻收起底栏：否则它会遮住正文（用户反馈过）
+    setBarsVisible(false);
+    try {
+      // 1) 从已渲染的 DOM 取段落：items=文本，idxs=真实 DOM 序号（空段已跳过）
+      const seg = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (v) => {
+          if (settled) return;
+          settled = true;
+          pendingSegsRef.current = null;
+          resolve(v);
+        };
+        pendingSegsRef.current = finish;
+        webViewRef.current.injectJavaScript(EXTRACT_SEGS_JS);
+        setTimeout(() => finish(null), 4000);
+      });
+      const texts = seg && Array.isArray(seg.items) ? seg.items : [];
+      const idxs = seg && Array.isArray(seg.idxs) ? seg.idxs : [];
+      if (!texts.length || idxs.length !== texts.length) {
+        Toast.show({
+          type: 'error',
+          text2: t('reader_translate_no_segments'),
+          position: 'bottom',
+          bottomOffset: 80,
+          visibilityTime: 2000,
+        });
+        return;
+      }
+
+      // 2) 先给每段在下方留出空位（只给有内容的段，否则会凭空多出空行）
+      webViewRef.current.injectJavaScript(`${placeholdersJs(idxs)}\ntrue;`);
+      setTranslateProgress({ done: 0, total: texts.length });
+
+      // 3) 按当前所选引擎分流：
+      //    device(本机 AI) → 逐段流式，token 事件实时写入（边翻边看）
+      //    其它(在线/机翻) → 批量请求
+      const { getTranslateEngine } = require('../web/translate/settings');
+      const engine = await getTranslateEngine();
+      const { Hymt } = NativeModules;
+
+      let doneN = 0;
+      let failed = 0;
+
+      if (engine === 'device' && Hymt) {
+        let initOk = false;
+        try {
+          initOk = await Hymt.isReady();
+          if (!initOk) initOk = await hymtInit(Hymt);
+        } catch (e) {
+          initOk = false;
+        }
+        if (!initOk) throw new Error(t('reader_translate_failed'));
+
+        for (let k = 0; k < texts.length; k += 1) {
+          // 用户已返回 / 切章 / 被新翻译取代 —— 立即停止，别再往（可能已卸载的）WebView 注入译文，
+          // 也不要让后半程的失败被当成"翻译失败"。
+          if (!alive()) break;
+          const domIdx = idxs[k];
+          // 该段开始翻译：占位显示 ⌛（已完成段落不受影响）。
+          // 严格串行：本段（含其所有分块）翻完才进入下一段。
+          webViewRef.current.injectJavaScript(`${setSegmentPendingJs(domIdx)}\ntrue;`);
+          // 长段落切块：每块单独流式翻译，已完成的块作为前缀累积到同一条译文里
+          const chunks = splitLongText(texts[k]);
+          segmentPrefixRef.current[domIdx] = '';
+          let segOk = false;
+          for (const chunk of chunks) {
+            // 块之间也查代际：被取代就停，不再往原生队列里加活
+            if (!alive()) break;
+            try {
+              // translateStream 的 resolve 值即该块译文；把它累积下来，
+              // 下一块的流式输出就会接在这段已经写好的文字后面。
+              // 整段不再切块，maxTokens 必须按长度给足，否则长段会被截断（hit_limit）
+              const maxTok = Math.max(512, Math.min(2048, Math.round(String(chunk).length * 1.2)));
+              let part = await streamWithTimeout(
+                Hymt.translateStream(chunk, domIdx, maxTok),
+              );
+              // 质量门禁：本机 2bit 模型实测会吐截断/混入他语/重复垃圾。
+              // 坏块用单段接口重试一次，仍坏就放弃该段并移除占位 —— 宁可留原文，
+              // 也绝不把垃圾译文显示给用户（fail-closed）。
+              if (looksBrokenZh(part, chunk)) {
+                diagEvent('hymt_quality', {
+                  attempt: -2,
+                  in_len: chunk.length,
+                  out_len: String(part || '').length,
+                  out_tail: String(part || '').slice(-30),
+                });
+                part = String(
+                  (await streamWithTimeout(Hymt.translate(chunk, maxTok))) || '',
+                );
+                if (looksBrokenZh(part, chunk)) throw new Error('broken translation');
+              }
+              segmentPrefixRef.current[domIdx] =
+                String(segmentPrefixRef.current[domIdx] || '') + String(part || '');
+              segOk = true;
+              // 把「通过质量门禁的正式译文」写回 DOM：
+              // 流式过程中写入的是模型原始输出，门禁重试后的结果才是最终版 ——
+              // 不写回来就会把坏译文（截断/混语）留在屏幕上。
+              webViewRef.current.injectJavaScript(
+                `${updateTransJs(domIdx, segmentPrefixRef.current[domIdx], true)}\ntrue;`,
+              );
+            } catch (e) {
+              segmentPrefixRef.current[domIdx] = '';
+              break;
+            }
+          }
+          // 被取代了：本段没跑完也不记失败，直接停（不污染失败数和提示）
+          if (!alive()) break;
+          if (!segOk) {
+            failed += 1;
+            webViewRef.current.injectJavaScript(`${removeTransJs(domIdx)}\ntrue;`);
+          } else {
+            // 本段（含所有分块）全部完成：去掉 pending 样式，⌛/弱化样式 → 正式译文
+            webViewRef.current.injectJavaScript(
+              `${updateTransJs(domIdx, segmentPrefixRef.current[domIdx] || '', false)}\ntrue;`,
+            );
+          }
+          delete segmentPrefixRef.current[domIdx];
+          doneN += 1;
+          setTranslateProgress({ done: doneN, total: texts.length });
+        }
+      } else {
+        const { translateTextsSmart } = require('../web/translate/bilingual');
+        const BATCH = 6;
+        for (let s0 = 0; s0 < texts.length; s0 += BATCH) {
+          if (!alive()) break;
+          const tchunk = texts.slice(s0, s0 + BATCH);
+          const ichunk = idxs.slice(s0, s0 + BATCH);
+          let zh = null;
+          try {
+            zh = await translateTextsSmart(tchunk);
+          } catch (e) {
+            zh = null;
+          }
+          if (zh && zh.length === tchunk.length) {
+            const js = tchunk
+              .map((_, j) =>
+                String(zh[j] || '').trim()
+                  ? updateTransJs(ichunk[j], zh[j], false)
+                  : removeTransJs(ichunk[j]),
+              )
+              .join('\n');
+            webViewRef.current.injectJavaScript(`${js}\ntrue;`);
+          } else {
+            failed += tchunk.length;
+            ichunk.forEach((di) => {
+              webViewRef.current.injectJavaScript(`${removeTransJs(di)}\ntrue;`);
+            });
+          }
+          doneN += tchunk.length;
+          setTranslateProgress({ done: doneN, total: texts.length });
+        }
+      }
+
+      setTranslated(true);
+      // 被取代/已离开的不弹失败提示（进行中的是别人的，不要污染当前页）
+      if (failed > 0 && alive()) {
+        Toast.show({
+          type: 'error',
+          text2: `${t('reader_translate_done_with_fail')} (${failed})`,
+          position: 'bottom',
+          bottomOffset: 80,
+          visibilityTime: 2500,
+        });
+      }
+    } catch (e) {
+      // 用户主动返回 / 切章 / 被取代导致的失败**不算"翻译失败"**（用户实测反馈：
+      // 没翻完就退出会弹出"翻译失败"，那是误报）。
+      if (!alive()) return;
+      Toast.show({
+        type: 'error',
+        text2: `${t('reader_translate_failed')}: ${e.message}`,
+        position: 'bottom',
+        bottomOffset: 80,
+        visibilityTime: 2500,
+      });
+    } finally {
+      translatingRef.current = false;
+      setTranslating(false);
+      // 进度清空 -> 底栏自动恢复显示阅读进度
+      setTranslateProgress(null);
+    }
+  }, [t]);
+
+  // 订阅本机流式翻译的 token 事件：每批 token 到达就把对应段落的译文**就地覆盖**，
+  // 界面表现为"原文下面边翻边写"。节流已在原生侧做（80ms 一次）。
+  useEffect(() => {
+    const { Hymt } = NativeModules;
+    if (!Hymt) return undefined;
+    let emitter = null;
+    try {
+      emitter = new NativeEventEmitter(Hymt);
+    } catch (e) {
+      return undefined;
+    }
+    const sub = emitter.addListener('hymt_token', (evt) => {
+      if (!evt || !webViewRef.current) return;
+      const idx = typeof evt.index === 'number' ? evt.index : -1;
+      if (idx < 0) return;
+      // 【关键修复】只更新"正在翻译中"的段：段翻完后我们会 delete 掉它的前缀记录，
+      // 此时若有迟到/串段的流式事件到达，必须忽略 —— 否则会用不完整文本覆盖已翻好的内容
+      //（真机现象：翻到下一段时，上一段译文突然变短或退回占位）。
+      if (!(idx in segmentPrefixRef.current)) return;
+      const pfx = segmentPrefixRef.current[idx] || '';
+      webViewRef.current.injectJavaScript(
+        `${updateTransJs(idx, pfx + String(evt.full || ''), true)}\ntrue;`,
+      );
+    });
+    return () => {
+      try {
+        sub.remove();
+      } catch (e) {
+        // 组件卸载时移除失败可忽略
+      }
+    };
+  }, []);
+
+  // 翻译进度提示：由 state 统一驱动（不再每段都调 Toast.show，避免动画堆积）。
+  // 这是**唯一的**翻译进度来源 —— 底栏不重复显示，两个进度条就不会打架。
+  useEffect(() => {
+    if (translateProgress && translateProgress.total > 0) {
+      Toast.show({
+        type: 'success',
+        text2: `${t('reader_translate_progress')} ${translateProgress.done}/${translateProgress.total}`,
+        position: 'bottom',
+        bottomOffset: 80,
+        autoHide: false,
+      });
+    } else {
+      Toast.hide();
+    }
+  }, [translateProgress, t]);
 
   const handleForwardButton = useCallback(async () => {
     if (hasNextChapter) {
@@ -749,6 +1167,25 @@ const ChapterReader = ({
           <Icon name="chevron-right" size={24} color={currentTheme.iconColor} />
         </TouchableOpacity>
       )}
+      {/* 本页翻译：点击后才开始翻，原文保留、译文逐段追加在下方 */}
+      <TouchableOpacity
+        style={[
+          styles.navButton,
+          {
+            backgroundColor: currentTheme.cardBackground,
+            marginLeft: 8,
+            opacity: translating ? 0.5 : 1,
+          },
+        ]}
+        onPress={handleTranslate}
+        disabled={translating}
+      >
+        <Icon
+          name="translate"
+          size={22}
+          color={translated ? currentTheme.primaryColor : currentTheme.iconColor}
+        />
+      </TouchableOpacity>
     </Animated.View>
   );
 
