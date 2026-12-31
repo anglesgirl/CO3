@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Linking,
   Modal,
   Pressable,
   ScrollView,
@@ -355,15 +354,6 @@ const SideMenu = ({
                     }
                   >
                     <Text style={styles.supportButtonText}>AO3</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[
-                      styles.supportButton,
-                      { backgroundColor: '#6366f1' },
-                    ]}
-                    onPress={() => Linking.openURL('https://ko-fi.com/tbvns')}
-                  >
-                    <Text style={styles.supportButtonText}>CO3</Text>
                   </TouchableOpacity>
                 </View>
               </View>
