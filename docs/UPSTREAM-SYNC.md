@@ -48,7 +48,10 @@
 2. **`android/app/build.gradle`**：加 `libs/echproxy.aar`、`androidx.core:core:1.13.1`、
    `kotlinx-coroutines-android:1.8.1` 依赖；`versionCode` 递增；
    `versionName` 改为 `<上游版本>-ech-test`；`packagingOptions.jniLibs.useLegacyPackaging=true`。
-   `applicationId` 保持上游 `com.co3`（测试包阶段不改独立包名）。
+   `applicationId` 改为旧正式包名 `com.anglesgirl.co3`（与
+   `google-services.json` 项目 ao3app-a00a3 的 client 匹配；只改
+   applicationId、不改 `namespace com.co3`，源码包路径不变）。同步上游时
+   勿改回 `com.co3`，否则 Firebase 插件构建直接失败。
 3. **`android/app/src/main/AndroidManifest.xml`**：`application` 加
    `networkSecurityConfig` + `extractNativeLibs="true"`；加 FileProvider
    （authorities=`${applicationId}.fileprovider`）。
@@ -119,6 +122,32 @@
     禁止推 Latest、禁止走更新通道。上游发版在 `create-release.yml`，
     不要混用。
 15. **`.gitignore`**：排除 `android/app/libs/*.aar`。
+
+18. **第三批整块移植（2026-12-31）**：同步时逐项核对——
+    - `main/screens/more/AccountCenter.jsx` + `main/web/account/inviteFlow.js`、
+      `inviteQueue.js`、`inviteRequest.js`、`passwordReset.js`：账号中心整页
+      （登录/找回密码/邀请申请与排队查询/激活），底层走 RC2
+      `ao3Request`/`requestManager`/`openEchBrowser`；路由
+      `Account=AccountCenter`、`Login=LoginScreen`。
+    - 本机 AI 翻译：`android/app/src/main/java/com/co3/hymt/HymtModule.kt`、
+      `HymtPackage.kt`、`com/arm/aichat/internal/InferenceEngineImpl.kt`（JNI
+      绑定官方 libai-chat.so，.so 由 CI 从官方 Hy-MT Demo APK 下载到
+      `jniLibs/arm64-v8a`，见 android-build.yml）；`main/web/translate/*.js`
+      六件套；`chapterReader.jsx` 翻译按钮/双语注入、
+      `workScreen.jsx` 标题/简介/章节名翻译接线、`Preferences` 翻译区。
+      翻译为插入式移植，保留 RC2 结构与第一批 ECH 内链/图片改动。
+    - Firebase：`package.json` `@react-native-firebase/app|analytics`、
+      `android/build.gradle` google-services classpath、
+      `android/app/build.gradle` apply 插件、`google-services.json`
+      （项目 ao3app-a00a3，client 包名 `com.anglesgirl.co3`，与
+      applicationId 对齐）；`main/utils/analytics.js` 无配置时静默。
+    - 品牌：`app.json`/`strings.xml`/i18n `general_app_name` 显示名
+      「小雅co3」、mipmap 图标恢复旧版、AboutScreen 只留作者博客行
+      （anglesya.win）、SideMenu 删 ko-fi（AO3 donate 保留走
+      `openEchBrowser`）。
+    - iOS 桥（第 14 项，未验证）：`ios/EchProxyBridge/`、`ios/HymtBridge/`
+      本地 pod + `ios/Podfile` + `ios-build.yml` gomobile/llama 步骤，
+      单独触发 iOS CI 验证，结论不与安卓混报。
 
 ## 三、登录 WebView 模式（必须原样保留，不要改直连）
 

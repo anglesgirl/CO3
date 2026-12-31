@@ -28,10 +28,14 @@ android {
 
     namespace "com.co3"
     defaultConfig {
-        // 【我方 ECH 接入点】保持上游 applicationId com.co3 不变（与上游测试包
-        // 同包名，方便对比；正式发布时再改为独立 applicationId）。
+        // 【我方 ECH 接入点】applicationId 用旧正式包名 com.anglesgirl.co3，
+        // 与 google-services.json（项目 ao3app-a00a3）的 client 匹配，否则
+        // :app:processReleaseGoogleServices 报 No matching client found。
+        // 只改 applicationId、不改 namespace：namespace 是源码包名 com.co3
+        // （Kotlin 包路径与 Manifest 相对组件名 .MainApplication 都基于它）。
+        // 代价：与此前 com.co3 测试包不是同包名，手机上需先卸载旧测试包。
         // gomobile 产出的 .so 需解压安装（见下方 packagingOptions）。
-        applicationId "com.co3"
+        applicationId "com.anglesgirl.co3"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 22
