@@ -16,6 +16,7 @@
 package echproxy
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"net"
 	"net/http"
@@ -58,6 +59,49 @@ func newChromeTLSConfig(serverName string, echList []byte, insecure bool, rootCA
 // 返回 *utls.UConn（实现 net.Conn），ConnectionState().ECHAccepted 可用。
 func browserTLSClient(raw net.Conn, cfg *utls.Config) *utls.UConn {
 	return utls.UClient(raw, cfg, utls.HelloChrome_131)
+}
+
+// negotiatedConn 包装 *utls.UConn，并额外提供标准库 crypto/tls 的连接状态。
+// 背景（2026-12-31 真机 malformed HTTP response 定位）：net/http 判断连接
+// 是否已协商 h2 时，Go 1.26 只认 *tls.Conn 类型断言、Go 1.27+ 认
+// ConnectionState() tls.ConnectionState 接口；utls 的 ConnectionState 是
+// 独立类型（非 alias），两种识别都落空，协商到 h2 的连接被当 HTTP/1.1
+// 解析。本包装把 uTLS 状态逐字段复制为标准状态（proto 保留原始 ALPN
+// 结果供 hostTransport 分发），使标准库与 x/net/http2 都能识别协商结果。
+// 注：标准状态的 ekm 闭包两边均不导出、无法复制，ExportKeyingMaterial
+// 不可用；net/http 客户端路径不调用它。
+type negotiatedConn struct {
+	*utls.UConn
+	proto string
+	state tls.ConnectionState
+}
+
+// ConnectionState 返回标准库视角的连接状态（NegotiatedProtocol 等）。
+func (c *negotiatedConn) ConnectionState() tls.ConnectionState { return c.state }
+
+// wrapNegotiated 在握手成功后把 *utls.UConn 包装为 negotiatedConn。
+// 必须在 HandshakeContext 成功后调用（状态字段此时才完整）。
+func wrapNegotiated(tc *utls.UConn) *negotiatedConn {
+	us := tc.ConnectionState()
+	return &negotiatedConn{
+		UConn: tc,
+		proto: us.NegotiatedProtocol,
+		state: tls.ConnectionState{
+			Version:                     us.Version,
+			HandshakeComplete:           us.HandshakeComplete,
+			DidResume:                   us.DidResume,
+			CipherSuite:                 us.CipherSuite,
+			NegotiatedProtocol:          us.NegotiatedProtocol,
+			NegotiatedProtocolIsMutual:  us.NegotiatedProtocolIsMutual,
+			ServerName:                  us.ServerName,
+			PeerCertificates:            us.PeerCertificates,
+			VerifiedChains:              us.VerifiedChains,
+			SignedCertificateTimestamps: us.SignedCertificateTimestamps,
+			OCSPResponse:                us.OCSPResponse,
+			TLSUnique:                   us.TLSUnique,
+			ECHAccepted:                 us.ECHAccepted,
+		},
+	}
 }
 
 // normalizeBrowserHeaders 把出站请求头归一到 Chrome 画像。

@@ -35,6 +35,7 @@ import (
 	"time"
 
 	utls "github.com/refraction-networking/utls"
+	"golang.org/x/net/http2"
 )
 
 var androidCertPool *x509.CertPool
@@ -223,7 +224,7 @@ type hostConf struct {
 	ips       []string
 	ech       []byte
 	as13335   bool
-	transport *http.Transport
+	transport http.RoundTripper
 }
 
 func setStatus(format string, a ...any) {
@@ -759,7 +760,7 @@ func (hr *hostRouter) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // transportFor lazily builds (and caches) a transport for a secondary host.
-func transportFor(host string) (*http.Transport, error) {
+func transportFor(host string) (http.RoundTripper, error) {
 	hostsMu.Lock()
 	if hc, ok := hostConfs[host]; ok && hc.transport != nil {
 		hostsMu.Unlock()
@@ -809,20 +810,138 @@ func transportFor(host string) (*http.Transport, error) {
 	} else {
 		setConfigInfo("%s is not AS13335; ordinary TLS via DoH", host)
 	}
-	hc.transport = &http.Transport{
-		DialTLSContext:        hostDialContext(host, hc, insecure),
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          10,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   dialTimeout,
-		ExpectContinueTimeout: 1 * time.Second,
-	}
+	hc.transport = newHostTransport(host, hc, insecure)
 
 	hostsMu.Lock()
 	hostConfs[host] = hc
 	hostsMu.Unlock()
 	noteLog("host %s ready (%d addr(s), ech=%v)", host, len(hc.ips), len(hc.ech) > 0)
 	return hc.transport, nil
+}
+
+// hostTransport 按单次连接的 ALPN 协商结果分发请求：协商到 h2 时走
+// golang.org/x/net/http2.Transport（自带连接池与多路复用），协商到
+// http/1.1（或服务端未协商 ALPN）时走标准 http.Transport 的 HTTP/1.1
+// 路径，两者绝不混用。
+//
+// 为什么不沿用标准库 Transport + ForceAttemptHTTP2（2026-12-31 真机
+// malformed HTTP response 根因）：CI 的 Go 1.26.8 在自定义 DialTLSContext
+// 分支只对 *tls.Conn 做类型断言来填充 tlsState，uTLS 的 *utls.UConn 必被
+// 跳过，tlsState 为 nil → 即使 ALPN 协商到 h2 也按 HTTP/1.1 解析服务端
+// 的 HTTP/2 SETTINGS 帧。浏览器指纹的 ALPN 顺序（h2, http/1.1）保持不变，
+// 由本分发层按实际协商结果选路，与 Go 版本无关。
+type hostTransport struct {
+	h1 *http.Transport
+	h2 *http2.Transport
+
+	mu          sync.Mutex
+	proto       string // 最近一次连接协商到的 ALPN："h2" / "http/1.1" / ""（未协商）
+	h1Confirmed bool   // 已确认该 host 走 HTTP/1.1（协商为 http/1.1 或未协商）
+}
+
+// errNotH2Negotiated 表示连接已建立但未协商到 h2（协商为 http/1.1 或无 ALPN）。
+var errNotH2Negotiated = errors.New("echproxy: connection did not negotiate h2")
+
+// errH2Negotiated 表示在 HTTP/1.1 路径上实际协商到了 h2（连接已关、请求未写出）。
+var errH2Negotiated = errors.New("echproxy: connection negotiated h2 on HTTP/1.1 path")
+
+// newHostTransport 为 host 构造分发 transport：h1 与 h2 共用同一条
+// hostDialContext 拨号链（ECH/fail-closed/逐 IP 重试逻辑全部保留）。
+func newHostTransport(host string, hc *hostConf, insecure bool) *hostTransport {
+	ht := &hostTransport{}
+	dial := hostDialContext(host, hc, insecure)
+	dialTLS := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if nc, ok := c.(*negotiatedConn); ok {
+			ht.mu.Lock()
+			ht.proto = nc.proto
+			if nc.proto == "http/1.1" {
+				ht.h1Confirmed = true
+			}
+			ht.mu.Unlock()
+		}
+		return c, nil
+	}
+	// HTTP/1.1 路径：TLSNextProto 空 map 关闭标准库内置 HTTP/2（文档明示的
+	// 禁用方式），ForceAttemptHTTP2 保持 false；拨号协商到 h2 时立即关连接
+	// 报错，绝不把 h2 连接交给 HTTP/1.1 解析。
+	ht.h1 = &http.Transport{
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dialTLS(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if nc, ok := c.(*negotiatedConn); ok && nc.proto == "h2" {
+				c.Close()
+				return nil, errH2Negotiated
+			}
+			return c, nil
+		},
+		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
+		MaxIdleConns:          10,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   dialTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	// HTTP/2 路径：拨号后校验协商结果，非 h2 立即关连接并报错，
+	// 由 RoundTrip 回退到 h1 路径重发（此时请求尚未写出，body 未消费）。
+	ht.h2 = &http2.Transport{
+		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
+			c, err := dialTLS(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if nc, ok := c.(*negotiatedConn); !ok || nc.proto != "h2" {
+				c.Close()
+				return nil, errNotH2Negotiated
+			}
+			return c, nil
+		},
+	}
+	return ht
+}
+
+func (ht *hostTransport) currentProto() string {
+	ht.mu.Lock()
+	defer ht.mu.Unlock()
+	return ht.proto
+}
+
+// RoundTrip 按已记录的协商结果选路；首次请求先探 h2，确认非 h2 后回退
+// h1 并记住结论，后续请求不再重复探测。拨号阶段的跨路重试只发生在
+// 请求尚未写出时（协商结果在拨号层已校验、连接已关），body 未被消费。
+func (ht *hostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ht.mu.Lock()
+	proto, h1Confirmed := ht.proto, ht.h1Confirmed
+	ht.mu.Unlock()
+	if proto == "h2" {
+		resp, err := ht.h2.RoundTrip(req)
+		if err != nil && ht.currentProto() == "http/1.1" {
+			return ht.h1.RoundTrip(req)
+		}
+		return resp, err
+	}
+	if proto == "http/1.1" || h1Confirmed {
+		resp, err := ht.h1.RoundTrip(req)
+		if err != nil && ht.currentProto() == "h2" {
+			return ht.h2.RoundTrip(req)
+		}
+		return resp, err
+	}
+	resp, err := ht.h2.RoundTrip(req)
+	if err == nil {
+		return resp, nil
+	}
+	if ht.currentProto() != "h2" {
+		ht.mu.Lock()
+		ht.h1Confirmed = true
+		ht.mu.Unlock()
+		return ht.h1.RoundTrip(req)
+	}
+	return nil, err
 }
 
 // hostDialContext dials a secondary host over its DoH-resolved addresses.
@@ -968,7 +1087,7 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 				r.Close()
 				return nil, errors.New("ECH not accepted by server"), nil
 			}
-			return tc, nil, nil
+			return wrapNegotiated(tc), nil, nil
 		}
 		if !hc.as13335 {
 			// 非 Cloudflare 上游：无 ECH，普通 TLS over DoH 地址。
@@ -1080,7 +1199,7 @@ func plainTLSHandshake(ctx context.Context, host string, d *net.Dialer, cands []
 		if wasECH {
 			setShakeInfo("ok via %s plain TLS (ECH downgraded)", c)
 		}
-		return tc, nil
+		return wrapNegotiated(tc), nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no dial candidates")
@@ -1238,7 +1357,7 @@ func echDialContext(sni string, echList []byte, cachePath string, insecure bool)
 				setShakeInfo("ok via %s ECHAccepted=%v TLS=%s ALPN=%q",
 					dialed, st.ECHAccepted, tlsVersionName(st.Version), st.NegotiatedProtocol)
 			})
-			return tc, nil
+			return wrapNegotiated(tc), nil
 		}
 		// 所有 ECH 候选都失败 → 直接报错，绝不降级到普通 TLS。
 		// 降级会暴露真实 SNI (archiveofourown.org)，导致 Cloudflare 返回
