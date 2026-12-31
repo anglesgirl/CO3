@@ -100,6 +100,19 @@
       判定（含子域），http/https 均改写到 127 回环，失败抛 IOException。
     - `main/screens/advancedSearch.jsx`、`main/web/browse/autoComplete.js`：
       自动补全经 `ao3Request`，禁止裸 fetch 直连 AO3。
+17. **部分恢复补齐（2026-12-31 第二批）**：同步时逐项核对——
+    - `main/screens/more/LoginScreen.jsx`：登录态以
+      `hasUserCredentials()`（Cookie user_credentials）为准；登录后
+      `fetchAccountIdentity(true)` 解析真实用户名（邮箱登录不存邮箱）；
+      登出 `deletePseudOnly()` + `clearIdentityCache()`。保留 RC2 的
+      `LoginError/BAD_CREDENTIALS` 错误契约。
+    - `main/screens/more/DebugScreen.jsx`：顶部诊断导出区（分享/复制
+      两按钮调 `exportDiagnostics`），SQL 调试区保留上游原样。
+    - `main/app.jsx`：import `rlog/remoteLogStats/logEnvOnce` 并在 App
+      组件首个 useEffect 启动埋点（app_start_env/app_start/app_start_stats）。
+    - `UpdateWorker.kt` + `LibraryHeadlessService.kt`：双层前台守卫
+      （`AppForegroundTracker.isForeground` 时跳过 headless），防 RN 前台
+      启动任务崩进程；同步时勿删，Tracker 已在 MainApplication 注册。
 14. **`.github/workflows/android-build.yml`**：私有测试构建——Go 1.26.8 +
     gomobile bind 生成 `echproxy.aar` + 导出符号防回归检查 +
     `assembleRelease` + **只 upload-artifact**。禁止发布 Release、
