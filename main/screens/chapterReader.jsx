@@ -19,7 +19,7 @@ import { CommentsScreen } from '../components/Reader/commentsScreen';
 import { getJsonSettings } from '../storage/jsonSettings';
 import Toast from 'react-native-toast-message';
 import { useTranslation } from 'react-i18next';
-import InAppBrowser from 'react-native-inappbrowser-reborn';
+import { openEchBrowser } from '../components/EchBrowser';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useNavigation } from '@react-navigation/native';
 
@@ -409,6 +409,101 @@ const ChapterReader = ({
   }, [hasPreviousChapter, onPreviousChapter, isIncognitoMode, scrollProgress, workId, chapterID, progressDAO]);
 
   const injectedJavaScript = `
+    // 【我方 ECH 接入点】外链图片兜底（旧版同款，见下方 wsrv.nl 逻辑）：
+    // ── 外链图片兜底：加载失败时改用图片代理（wsrv.nl）重试 ──
+    // 用途：文章里引用的站外图常因防盗链（Referer 校验）或被墙而打不开，
+    //      由代理服务端去取原图，能绕开 Referer 限制。
+    // 【只在加载失败时回退，不做无条件替换】—— 无条件替换会把本来能看的图也弄坏
+    // （Photon 那类代理还有白名单：Wikipedia→400、imgur→429，这是当初只留 wsrv.nl 的原因之一）。
+    // 安全性：代理请求的 SNI 是 wsrv.nl，不是被墙的原图域名；
+    //   AO3 自身域名与已代理过的地址都不动。
+    (function () {
+      var AO3 = /(^|\\.)archiveofourown\\.org$/;
+      // 明显不是图片的扩展名直接跳过（wsrv.nl 支持任意图床、无需白名单，
+      // 但没必要对视频/音频/文档白跑一趟）。
+      // 【为什么用黑名单而不是白名单】很多图床链接**没有扩展名**
+      // （如 pbs.twimg.com/media/xxx?format=jpg），白名单会把它们整批漏掉。
+      var NOT_IMG = /\\.(mp4|webm|mkv|mov|mp3|m4a|ogg|wav|flac|pdf|zip|rar|7z|svg)($|[?#])/i;
+      /**
+       * 图片代理链：按顺序尝试，前一个失败再试下一个。
+       *
+       * 【当前只放 wsrv.nl】它走 Cloudflare（国内 CF 未墙，只是慢），开源图片代理、
+       * **没有图床白名单**（Photon 会拒 Wikipedia/imgur 等）。
+       * 之前放过 Photon（i1.wp.com）作备用，但实测它走 Automattic 自己的 CDN
+       * （192.0.77.2），国内移动网络**大部分地区 i0/i1/i2 全部被封**，备用价值接近零，
+       * 只会多一次无谓请求，因此移除。
+       *
+       * 保留"链"的结构：将来要换、或要加自建代理（如自己的 CF Worker）只改这一处。
+       */
+      function proxyChain(u) {
+        var out = [];
+        try {
+          var a = document.createElement('a');
+          a.href = u;
+          if (a.protocol !== 'http:' && a.protocol !== 'https:') return out;
+          if (!a.hostname || AO3.test(a.hostname)) return out;
+          if (NOT_IMG.test(a.pathname + a.search)) return out;
+          // 走 HTTPS：wsrv.nl 支持，且 HTTPS 下 SNI 只是 wsrv.nl（不暴露原图域名），
+          // 而 HTTP 是明文，Host 头与路径都裸奔、也更容易被干扰。
+          out.push('https://wsrv.nl/?url=' + encodeURIComponent(u));
+        } catch (e) {}
+        return out;
+      }
+      function retry(img) {
+        var orig = img.__co3OriginalSrc || img.getAttribute('data-co3-orig') || img.getAttribute('src') || img.src || '';
+        if (!orig) return;
+        if (!img.__co3OriginalSrc) img.__co3OriginalSrc = orig;
+        var current = img.getAttribute('src') || '';
+        // 图片站点可能会自行在 src 与 data-src 间切换；只在当前仍是原地址时代理。
+        if (current.indexOf('wsrv.nl/') >= 0) return;
+        var cands = proxyChain(orig);
+        var tried = img.__co3Tried || 0;
+        if (tried >= cands.length) return;
+        img.__co3Tried = tried + 1;
+        img.__co3ProxyUrl = cands[tried];
+        img.src = img.__co3ProxyUrl;
+      }
+      function hook(img) {
+        if (!img) return;
+        if (!img.__co3OriginalSrc) {
+          img.__co3OriginalSrc = img.getAttribute('data-co3-orig') || img.getAttribute('src') || img.getAttribute('data-src') || img.src || '';
+        }
+        if (img.__co3Proxy) return;
+        img.__co3Proxy = 1;
+        img.__co3Tried = 0;
+        img.addEventListener('error', function () {
+          if (img.__co3ProxyUrl && (img.getAttribute('src') || '').indexOf('wsrv.nl/') >= 0) {
+            webViewLog('image_proxy_fail host=' + (new URL(img.__co3ProxyUrl)).hostname);
+            return;
+          }
+          retry(img);
+        });
+        img.addEventListener('load', function () {
+          if (img.__co3ProxyUrl && (img.getAttribute('src') || '').indexOf('wsrv.nl/') >= 0) {
+            webViewLog('image_proxy_ok host=wsrv.nl');
+          }
+        });
+        if (img.complete && img.naturalWidth === 0) retry(img);
+      }
+      var list = document.querySelectorAll('img');
+      for (var i = 0; i < list.length; i++) hook(list[i]);
+      try {
+        new MutationObserver(function (muts) {
+          for (var m = 0; m < muts.length; m++) {
+            var added = muts[m].addedNodes;
+            for (var n = 0; n < added.length; n++) {
+              var el = added[n];
+              if (el.nodeType !== 1) continue;
+              if (el.tagName === 'IMG') hook(el);
+              else if (el.querySelectorAll) {
+                var subs = el.querySelectorAll('img');
+                for (var s = 0; s < subs.length; s++) hook(subs[s]);
+              }
+            }
+          }
+        }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset', 'data-src', 'data-original'] });
+      } catch (e) {}
+    })();
     //Initial scroll. That's not perfect since some CSS element / image might have not loaded yet and you then lose like 5% every times
     //Works fine on only text tho
     const ch = document.body.scrollHeight;
@@ -716,35 +811,15 @@ const ChapterReader = ({
           onOpenWindow={ (syntheticEvent) => {
             const { nativeEvent } = syntheticEvent;
             const { targetUrl } = nativeEvent
-            InAppBrowser.open(targetUrl, {
-              // Android
-              showTitle: true,
-              toolbarColor: currentTheme.backgroundColor,
-              enableUrlBarHiding: true,
-              enableDefaultShare: true,
-              forceCloseOnRedirection: false,
-              // iOS
-              dismissButtonStyle: 'close',
-              preferredBarTintColor: currentTheme.backgroundColor,
-              preferredControlTintColor: 'white',
-            });
+            // 【我方 ECH 接入点】章节内链统一走应用内 ECH 浏览器，
+            // 受保护域绝不交给系统浏览器（明文 SNI 泄漏）。
+            openEchBrowser(targetUrl);
           }}
           onShouldStartLoadWithRequest={(req) => {
             const url = req.url ?? '';
             if (url === 'about:blank' || url.startsWith('about:blank#')) return true;
             if (url.startsWith('http://') || url.startsWith('https://')) {
-              InAppBrowser.open(url, {
-                // Android
-                showTitle: true,
-                toolbarColor: currentTheme.backgroundColor,
-                enableUrlBarHiding: true,
-                enableDefaultShare: true,
-                forceCloseOnRedirection: false,
-                // iOS
-                dismissButtonStyle: 'close',
-                preferredBarTintColor: currentTheme.backgroundColor,
-                preferredControlTintColor: 'white',
-              }).catch((e) => {
+              openEchBrowser(url).catch((e) => {
                 Toast.show({
                   type: "error",
                   text1: t('reader_error_opening_link'),
