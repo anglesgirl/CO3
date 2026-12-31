@@ -287,9 +287,27 @@ export function initEch() {
       try {
         await echKy.get('https://archiveofourown.org/', { timeout: 20000 }).text();
         console.log(`[ECH] warm-up complete in ${Date.now() - t0}ms`);
+        // 诊断导出 trace：预热成败决定 config/dns/handshake 是否已热。
+        // 此前原生侧全仓无 Diagnostics.trace 调用点，导出本会话段恒空
+        // （2026-12-31 第三批包真机诊断只有 2026-10-14 旧 trace）。
+        try {
+          const diag = NativeModules.CoDiag;
+          if (diag && typeof diag.trace === 'function') {
+            await diag.trace('boot.warmup_ok', { ms: Date.now() - t0 });
+          }
+        } catch {}
       } catch (e) {
         // 预热失败不阻塞：真实请求仍会正常走（只是慢一次）
         console.log(`[ECH] warm-up request failed in ${Date.now() - t0}ms: ${e?.message ?? e}`);
+        try {
+          const diag = NativeModules.CoDiag;
+          if (diag && typeof diag.trace === 'function') {
+            await diag.trace('boot.warmup_failed', {
+              ms: Date.now() - t0,
+              error: String(e?.message ?? e).slice(0, 300),
+            });
+          }
+        } catch {}
       }
     } catch {}
   };

@@ -29,7 +29,9 @@ func TestBuiltinSnapshotCurrent(t *testing.T) {
 	if err != nil || len(b) == 0 {
 		t.Fatalf("builtin decode: %v len=%d", err, len(b))
 	}
-	want := "AEX+DQBBBwAgACCjEKzlDEJNn3CKVoEc7NJt0HJP+pGvenoJZv4RGC2aIgAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
+	// 2026-12-31 晚间 live 值（与 cloudflare-dns.com 及 archiveofourown.org
+	// 自身 HTTPS ech= 一致）；白天值 AEX+DQBBBw... 当晚已轮换失效。
+	want := "AEX+DQBBCAAgACDiab1ed9Ns7/Ip398Qkxt9GXL1/9Ow+AxZBD7EhDqLNwAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
 	if builtinCFECHConfigB64 != want {
 		t.Errorf("builtin snapshot outdated, got %s", builtinCFECHConfigB64)
 	}

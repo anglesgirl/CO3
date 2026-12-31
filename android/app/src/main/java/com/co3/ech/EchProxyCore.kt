@@ -139,6 +139,21 @@ object EchProxyCore {
             lastIps = effIps
             saveState(chosen, effDoh, effIps)
             Log.i(TAG, "ECH proxy listening on http://127.0.0.1:$chosen")
+            // 2026-12-31 补 trace：新版此前全仓无 Diagnostics.trace 调用点，
+            // 导出只有旧落盘 trace、本会话段恒空。启动成功是还原
+            // config/dns/handshake 链的第一环，先落盘再说。
+            runCatching {
+                com.co3.Diagnostics.trace(
+                    "boot.proxy_started",
+                    mapOf(
+                        "port" to chosen,
+                        "hasDoh" to effDoh.isNotEmpty(),
+                        "doh" to effDoh.take(200),
+                        "hasIp" to effIps.isNotEmpty(),
+                        "ips" to effIps.take(200),
+                    ),
+                )
+            }
             return chosen
         }
     }
@@ -161,6 +176,8 @@ object EchProxyCore {
 
     fun lastStatus(): String = runCatching { Echproxy.lastStatus() }.getOrDefault("")
     fun drainLogs(): String = runCatching { Echproxy.drainLogs() }.getOrDefault("")
+    /** 诊断导出专用：返回 Go 日志拷贝不清缓冲（echKy 每 5s drain 会清掉导出要读的那份）。 */
+    fun snapshotLogs(): String = runCatching { Echproxy.snapshotLogs() }.getOrDefault("")
     fun jarInfo(): String = runCatching { Echproxy.jarInfo() }.getOrDefault("")
     fun clearSessionCookies() = runCatching { Echproxy.clearSessionCookies() }
     fun fetchTxt(doh: String, name: String): String =

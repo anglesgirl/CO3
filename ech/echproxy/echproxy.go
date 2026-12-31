@@ -46,13 +46,17 @@ const (
 	// 超时通常 ~10s，20s 是二次重试的累积；串行试多个候选时 40s+ 才轮到
 	// 可用 IP（用户实测每次请求卡 40s+）。5s 足够 TCP 往返判定失败。
 	dialTimeout = 5 * time.Second
-	// DoH 查询超时独立控制：网络差时 20s 太慢，5s 失败后走缓存或种子 IP 兜底。
-	dohTimeout = 5 * time.Second
-	// ECH 公钥配置缓存 5 小时:公钥轮换频率远低于此,期间连接直接用缓存握手,
-	// 避免每次启动/换 host 都实时查 DoH。兜底配置(server retry_configs / 目标
-	// 自身 ech= / operator fallback)同样缓存,失败后降级普通 TLS。
-	publicECHCacheTTL = 5 * time.Hour
-)
+		// DoH 查询超时独立控制：网络差时 20s 太慢，5s 失败后走缓存或种子 IP 兜底。
+		dohTimeout = 5 * time.Second
+		// dohQuery 总预算：串行试多个 DoH 端点时封顶 12s，单端点尝试封顶
+		// dohTimeout。旧逻辑总预算=单端点超时=5s，首个端点慢/挂即可吃光
+		// 预算，后续网关端点根本试不到（2026-12-31 第三批包真机 DoH 全灭）。
+		dohQueryBudget = 12 * time.Second
+		// ECH 公钥配置缓存 5 小时:公钥轮换频率远低于此,期间连接直接用缓存握手,
+		// 避免每次启动/换 host 都实时查 DoH。兜底配置(server retry_configs / 目标
+		// 自身 ech= / operator fallback)同样缓存,失败后降级普通 TLS。
+		publicECHCacheTTL = 5 * time.Hour
+	)
 
 var (
 	mu          sync.Mutex
@@ -110,6 +114,16 @@ func DrainLogs() string {
 	logRing = nil
 	logRingMu.Unlock()
 	return out
+}
+
+// SnapshotLogs 返回 Go 侧内部事件日志的拷贝但不清空（供诊断导出）。
+// echKy.js 每 5s 调 DrainLogs 把日志拉走上报远程日志，导出时再 DrainLogs
+// 常常已空（2026-12-31 真机诊断「Go proxy 内部日志为空」根因之一）。
+// 导出走 SnapshotLogs，远程上报继续走 DrainLogs，互不影响。
+func SnapshotLogs() string {
+	logRingMu.Lock()
+	defer logRingMu.Unlock()
+	return strings.Join(logRing, "\n")
 }
 
 // cookieJar 是代理的会话 cookie 容器(每个 Start 重建)。提升为包级变量,
@@ -1390,6 +1404,19 @@ func dohDialContext() func(ctx context.Context, network, addr string) (net.Conn,
 	mu.Lock()
 	custom := append([]string(nil), customIPs...)
 	mu.Unlock()
+	// 2026-12-31 修复（第三批包真机 DoH 全灭）：无 customIPs 时旧逻辑返回
+	// nil 直接走系统 DNS，而电信网络下网关端点域名（pieqllv9i7.*.com）
+	// 系统解析正是被污染/超时卡死的那一环；resolveDoHHostIPs 已写好
+	// （系统 DNS 3s 超时 + 内置 162.159.36.5/20 兜底）却全仓无人调用。
+	// 现在从 activeDoH 解析端点 IP 作为直连候选（SNI 仍是端点域名），
+	// customIPs（目标域官方段）排在最前、端点 IP 殿后——注意 Gateway 段
+	// IP 只能用来连 DoH 端点本身，绝不能并入连 AO3 的 customIPs（CF 1034）。
+	if len(custom) == 0 {
+		hostsMu.Lock()
+		doh := activeDoH
+		hostsMu.Unlock()
+		custom = resolveDoHHostIPs(doh)
+	}
 	if len(custom) == 0 {
 		return nil
 	}
@@ -1418,9 +1445,10 @@ func dohDialContext() func(ctx context.Context, network, addr string) (net.Conn,
 
 // dohQuery performs a DoH JSON query and returns the answer records.
 func dohQuery(endpoint, name, qtype string) (*dohResp, error) {
-	// 整体预算：所有端点顺序尝试总超时封顶，避免启动拉取 ECH 配置时
-	// 被不可达端点串行拖死（单端点 Client.Timeout=dohTimeout）。
-	deadline := time.Now().Add(dohTimeout)
+	// 整体预算：所有端点顺序尝试总超时封顶 dohQueryBudget（12s），
+	// 单端点尝试封顶 dohTimeout（5s）。旧逻辑总预算=5s，首个端点慢即可
+	// 吃光预算导致后续网关端点误判死（2026-12-31 真机 DoH failed 根因）。
+	deadline := time.Now().Add(dohQueryBudget)
 	var lastErr error
 	for _, base := range strings.Split(endpoint, ",") {
 		base = strings.TrimSpace(base)
@@ -1456,6 +1484,9 @@ func dohQuery(endpoint, name, qtype string) (*dohResp, error) {
 			transport.DialContext = dc
 		}
 		remain := time.Until(deadline)
+		if remain > dohTimeout {
+			remain = dohTimeout
+		}
 		if remain <= 0 {
 			break
 		}
@@ -1480,11 +1511,13 @@ func dohQuery(endpoint, name, qtype string) (*dohResp, error) {
 			lastErr = fmt.Errorf("DoH DNS status %d via %s", dr.Status, base)
 			continue
 		}
+		noteLog("doh.query.ok via %s name=%s type=%s answers=%d", base, name, qtype, len(dr.Answer))
 		return &dr, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no DoH endpoint configured")
 	}
+	noteLog("doh.query.failed name=%s type=%s err=%v", name, qtype, lastErr)
 	return nil, lastErr
 }
 
@@ -1730,7 +1763,15 @@ const cloudflareECHHost = "cloudflare-ech.com"
 // dns.google / pieqllv9i7.cloudflare-gateway.com 四端点交叉核对一致
 // (archiveofourown.org 与 cloudflare-ech.com 同值)。注意:沙箱在境外,
 // 电信网络可达性仍需真机复测。
-const builtinCFECHConfigB64 = "AEX+DQBBBwAgACCjEKzlDEJNn3CKVoEc7NJt0HJP+pGvenoJZv4RGC2aIgAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
+// 2026-12-31 晚间再更新:白天值(AEX+DQBBBw...)当晚已轮换失效——第三批包
+// 真机诊断 config=built-in forced refresh 后握手回落 cloudflare-ech.com
+// 证书校验失败,与旧快照失效症状一致。晚间沙箱交叉核对:cloudflare-dns.com
+// 给出 AEX+DQBBCAAgACDi... (cloudflare-ech.com 与 archiveofourown.org
+// 自身同值, TTL 数分钟级轮换), one.one.one.one/dns.google/两个网关端点
+// 给出另一并行值 AEX+DQBBTQAgACARDE... —— 两值并存疑似灰度/多配置。
+// 内置只放 cloudflare-dns.com 与目标自身一致的那一份;实时拉取仍以
+// DoH 成功为准,内置只是 DoH 全挂时的最后兜底。
+const builtinCFECHConfigB64 = "AEX+DQBBCAAgACDiab1ed9Ns7/Ip398Qkxt9GXL1/9Ow+AxZBD7EhDqLNwAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
 
 // builtinDoHHostIPs 是 Cloudflare Gateway DoH 端点域名当前解析的 IP 快照
 // (2026-08-13 实测 pieqllv9i7.cloudflare-gateway.com → 162.159.36.5/20)。

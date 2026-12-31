@@ -187,18 +187,27 @@
   operator fallback → 内置快照）再逐 IP 重试一轮，仍失败报错。
   AS13335 非受保护上游仍保留降级普通 TLS。同步上游时勿把受保护域
   重新并入通用降级路径。内置 ECH 快照当前值：
-  `AEX+DQBBBwAgACCjEKzlDEJNn3CKVoEc7NJt0HJP+pGvenoJZv4RGC2aIgAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA=`
-  （2026-12-31 经 cloudflare-dns.com / one.one.one.one / dns.google /
-  pieqllv9i7 网关四端点核对；旧快照已轮换失效，过期以真机握手为准）。
+  `AEX+DQBBCAAgACDiab1ed9Ns7/Ip398Qkxt9GXL1/9Ow+AxZBD7EhDqLNwAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA=`
+  （2026-12-31 晚间经 cloudflare-dns.com 与目标自身 HTTPS ech= 核对；
+  白天值当日已轮换失效，晚间另有一并行值 AEX+DQBBTQAgACARDE...，内置
+  只放与目标自身一致的一份，过期以实时拉取与真机握手为准）。
 - **启动时实时拉取最新 ECH 配置（2026-12-31 用户要求）**：每次打开
   App / Go 代理启动、首次为某 host 建 transport 时，
   `loadECHConfigWithFallbacks` 优先实时拉取：① cloudflare-ech.com
-  HTTPS `ech=`（多 DoH 端点顺序试，单次查询总预算 `dohTimeout=5s`
-  封顶，失败不无限阻塞首次打开）→ ② 目标自身 HTTPS `ech=` →
+  HTTPS `ech=`（多 DoH 端点顺序试，总预算 `dohQueryBudget=12s`、
+  单端点封顶 `dohTimeout=5s`，失败不无限阻塞首次打开）→ ② 目标自身 HTTPS `ech=` →
   ③ 落盘缓存（5h TTL）→ ④ operator fallback → ⑤ 内置快照。
   拉取成功立即落盘更新缓存并用于本次握手；握手被拒时 server
   `retry_configs` 仍兜底并回写缓存。内置快照只作最后兜底，
   公钥轮换后靠实时拉取/retry 自愈，不要指望长期靠更新快照维持。
+- **DoH 端点 IP 直连兜底（2026-12-31 晚修复）**：无 customIPs 时
+  `dohDialContext` 经 `resolveDoHHostIPs(activeDoH)` 解析网关端点 IP
+  （系统 DNS 3s 超时 + 内置 162.159.36.5/20）直连 DoH（SNI 保持端点
+  域名），不再裸走系统 DNS；Gateway 段 IP 只连 DoH 端点本身，禁止
+  并入连 AO3 的 customIPs（CF 1034）。诊断导出走 `SnapshotLogs`
+  （拷贝不清），`EchProxyCore` 启动成功与 echKy 预热结果写
+  `Diagnostics.trace` 落盘（`boot.proxy_started`/`boot.warmup_*`），
+  保证导出含本次会话 config/dns/handshake 链。
 
 ## 五、浏览器指纹（TLS + HTTP 头）
 

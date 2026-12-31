@@ -217,7 +217,10 @@ object Diagnostics {
         }
         runCatching {
             // Go 侧详细事件（解析 IP / ECH 来源 / 竞速 / 拉黑 / 切换 / reresolve）。
-            val logs = com.co3.ech.EchProxyCore.drainLogs()
+            // 2026-12-31 修复：导出走 snapshotLogs（拷贝不清）而非 drainLogs。
+            // echKy.js 每 5s drainNativeLogs 拉一次上报，导出时再 drain
+            // 常常已空 —— 真机诊断「Go proxy 内部日志为空」根因之一。
+            val logs = com.co3.ech.EchProxyCore.snapshotLogs()
             sb.append("\n----- Go proxy 内部日志 -----\n")
             sb.append(if (logs.isBlank()) "(空)" else logs).append('\n')
         }

@@ -54,6 +54,33 @@ class CoDiagModule(private val ctx: ReactApplicationContext) :
         }
     }
 
+    /**
+     * 全流程 trace（落盘 co3-trace.log + 本会话缓冲，供诊断导出）。
+     * 2026-12-31 补：此前桥上只有 event（远程上报通道），无 trace 转发，
+     * JS 侧想落盘的启动/预热事件无处可去，导出本会话段恒空。
+     */
+    @ReactMethod
+    fun trace(step: String, fields: ReadableMap?) {
+        try {
+            val map = mutableMapOf<String, Any?>()
+            fields?.let { m ->
+                val keys = m.keySetIterator()
+                while (keys.hasNextKey()) {
+                    val k = keys.nextKey()
+                    map[k] = when (m.getType(k)) {
+                        ReadableType.Number -> m.getDouble(k).toString()
+                        ReadableType.Boolean -> m.getBoolean(k).toString()
+                        ReadableType.Null -> ""
+                        else -> m.getString(k) ?: ""
+                    }
+                }
+            }
+            Diagnostics.trace(step, map)
+        } catch (t: Throwable) {
+            android.util.Log.w("CO-DIAG", "trace failed: ${t.message}")
+        }
+    }
+
     /** 原生侧诊断全文（环境 + crash.log + 落盘 trace + 本会话缓冲）。 */
     @ReactMethod
     fun exportNativeLogs(promise: Promise) {
