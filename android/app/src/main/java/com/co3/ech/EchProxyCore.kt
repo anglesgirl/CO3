@@ -1,0 +1,213 @@
+package com.co3.ech
+
+import android.content.Context
+import android.util.Log
+import android.webkit.CookieManager
+import echproxy.Echproxy
+import java.net.ServerSocket
+import java.net.Socket
+
+/**
+ * Go ECH 代理运行时（Android，同进程内嵌）。
+ *
+ * 【来源】安卓回迁 Go：苹果端与安卓端统一用 `ech/echproxy.go`
+ * （gomobile bind 出的 aar）。Go 库通过 JNI 跑在 App 自身进程内（非独立
+ * 子进程）——不存在"单独 Go 进程被系统回收"的问题；App 存活即代理存活。
+ *
+ * 【职责】
+ *  - 幂等启动 Go 代理（127.0.0.1:<port>，端口自动选择，撞 already running
+ *    先 Stop 再 Start——镜像 iOS EchProxyModule.swift 的防竞态逻辑）
+ *  - 状态/日志/cookie jar 的透传（status/drainLogs/jarInfo/clearSessionCookies/fetchTxt）
+ *  - 把 Go jar 里的 AO3 域 cookie 同步进 CookieManager：WebView 收的是改写后
+ *    的 127.0.0.1 域 cookie（页面 origin），但登录态判据
+ *    （hasUserCredentials / 登录成功检测）读 CookieManager 的 AO3 域——
+ *    页面加载后同步一次，登录态即可正常识别。
+ *
+ * 【后台恢复】进程被系统整杀后 runningPort 归零，前台恢复/下一次请求时
+ * [ensureStarted] 会重新选端口拉起 Go 代理；上次启动参数（DoH/IP 列表）
+ * 记在内存里，恢复时复用，不需要 JS 再传一遍。为避免每次冷启动都换端口
+ * 导致 WebView 已加载页面里的 127 地址失效，端口尽量复用上次值（落盘
+ * 保存，进程重启后仍优先试同一个端口，被占用才换新端口）。
+ *
+ * 不依赖 RN（MainApplication 启动时即可调用）；Go aar 由 CI 的 gomobile
+ * 步骤生成（见 android-build.yml）。
+ */
+object EchProxyCore {
+    private const val TAG = "CO-ECHPROXY"
+    private const val PREF_NAME = "co3_ech_proxy"
+    private const val KEY_PORT = "port"
+    private const val KEY_DOH = "doh"
+    private const val KEY_IPS = "ips"
+    const val TARGET = "archiveofourown.org"
+
+    /** Application 注入的 context（拿 cacheDir 存 ECH 配置缓存、SharedPreferences 存端口）。 */
+    @Volatile var appContext: Context? = null
+
+    @Volatile
+    private var runningPort = 0
+    private val lock = Any()
+
+    // 上次成功启动的参数：进程被杀后恢复时复用，避免调用方传空串把 DoH 配置冲掉。
+    @Volatile private var lastDoh: String = ""
+    @Volatile private var lastIps: String = ""
+
+    val isRunning: Boolean get() = runningPort != 0 && isListening(runningPort)
+    val port: Int get() = runningPort
+    val baseUrl: String get() = "http://127.0.0.1:$runningPort"
+
+    private fun prefs() = appContext?.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+
+    private fun savedPort(): Int = try {
+        prefs()?.getInt(KEY_PORT, 0) ?: 0
+    } catch (e: Exception) {
+        0
+    }
+
+    private fun saveState(port: Int, doh: String, ips: String) {
+        try {
+            prefs()?.edit()
+                ?.putInt(KEY_PORT, port)
+                ?.putString(KEY_DOH, doh)
+                ?.putString(KEY_IPS, ips)
+                ?.apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "saveState failed: ${e.message}")
+        }
+    }
+
+    private fun savedState(): Triple<Int, String, String> {
+        return try {
+            val p = prefs() ?: return Triple(0, "", "")
+            Triple(
+                p.getInt(KEY_PORT, 0),
+                p.getString(KEY_DOH, "") ?: "",
+                p.getString(KEY_IPS, "") ?: "",
+            )
+        } catch (e: Exception) {
+            Triple(0, "", "")
+        }
+    }
+
+    /**
+     * 幂等启动：已在跑直接复用端口；port=0 时优先复用上次落盘端口（被占用才换新）；
+     * doh/ipList 为空时复用上次成功参数。返回实际端口，失败 0。
+     */
+    fun ensureStarted(port: Int, doh: String, ipList: String): Int {
+        synchronized(lock) {
+            if (runningPort != 0 && isListening(runningPort)) return runningPort
+            // 恢复路径：本次没传参就用上次记下的（内存优先，其次落盘）。
+            val effDoh = doh.ifEmpty { lastDoh.ifEmpty { savedState().second } }
+            val effIps = ipList.ifEmpty { lastIps.ifEmpty { savedState().third } }
+            var chosen = when {
+                port != 0 -> port
+                savedPort() != 0 && !isListening(savedPort()) -> savedPort()
+                else -> freePort()
+            }
+            if (chosen == 0) return 0
+            val cache = appContext?.cacheDir?.absolutePath?.let { "$it/ech-public-config.json" } ?: ""
+            try {
+                // gomobile: func Start(listen, target, echB64, doh, ipList, cpArg string, insecure bool) error
+                Echproxy.start("127.0.0.1:$chosen", TARGET, "", effDoh, effIps, cache, false)
+            } catch (e: Exception) {
+                if (e.message?.contains("already running", ignoreCase = true) == true) {
+                    // 旧实例端口未知（JS 重载/重启竞态）→ 停掉重启，比整个 App 断网好。
+                    runCatching { Echproxy.stop() }
+                    try {
+                        Echproxy.start("127.0.0.1:$chosen", TARGET, "", effDoh, effIps, cache, false)
+                    } catch (e2: Exception) {
+                        Log.w(TAG, "restart failed: ${e2.message}")
+                        return 0
+                    }
+                } else if (e.message?.contains("address already in use", ignoreCase = true) == true && port == 0) {
+                    // 复用端口被别的进程占用 → 换一个空闲端口再试一次。
+                    val retry = freePort()
+                    if (retry == 0) return 0
+                    chosen = retry
+                    try {
+                        Echproxy.start("127.0.0.1:$chosen", TARGET, "", effDoh, effIps, cache, false)
+                    } catch (e2: Exception) {
+                        Log.w(TAG, "start on fresh port failed: ${e2.message}")
+                        return 0
+                    }
+                } else {
+                    Log.w(TAG, "start failed: ${e.message}")
+                    return 0
+                }
+            }
+            runningPort = chosen
+            lastDoh = effDoh
+            lastIps = effIps
+            saveState(chosen, effDoh, effIps)
+            Log.i(TAG, "ECH proxy listening on http://127.0.0.1:$chosen")
+            return chosen
+        }
+    }
+
+    /**
+     * 前台恢复入口：进程被杀后首次回到前台时调用。代理不在跑就用上次参数拉起，
+     * 在跑则直接返回当前端口。幂等，可在每次 onStart 反复调用。
+     */
+    fun ensureRunningOnForeground(): Int {
+        if (isRunning) return runningPort
+        return ensureStarted(0, lastDoh, lastIps)
+    }
+
+    fun stop() {
+        synchronized(lock) {
+            runCatching { Echproxy.stop() }
+            runningPort = 0
+        }
+    }
+
+    fun lastStatus(): String = runCatching { Echproxy.lastStatus() }.getOrDefault("")
+    fun drainLogs(): String = runCatching { Echproxy.drainLogs() }.getOrDefault("")
+    fun jarInfo(): String = runCatching { Echproxy.jarInfo() }.getOrDefault("")
+    fun clearSessionCookies() = runCatching { Echproxy.clearSessionCookies() }
+    fun fetchTxt(doh: String, name: String): String =
+        runCatching { Echproxy.fetchTxt(doh, name) }.getOrDefault("")
+
+    fun isListening(port: Int): Boolean = try {
+        Socket("127.0.0.1", port).use { true }
+    } catch (e: Exception) {
+        false
+    }
+
+    fun freePort(): Int = try {
+        ServerSocket(0).use { it.localPort }
+    } catch (e: Exception) {
+        0
+    }
+
+    // 单行形如：
+    //   user_credentials="xxx" domain="archiveofourown.org" path="/" secure=true maxAge=0
+    private val COOKIE_LINE =
+        Regex("""^\s*([^=\s"]+)="([^"]*)" domain="([^"]*)" path="([^"]*)" secure=(\w+) maxAge=(-?\d+)""")
+
+    /**
+     * 把 Go jar 里的 AO3 域 cookie 同步进 CookieManager（AO3 域）。
+     * 页面加载后调用（EchWebViewManager.onPageFinished）；幂等，可反复调。
+     */
+    fun syncCookiesToCookieManager() {
+        val info = jarInfo()
+        if (info.isBlank() || info.startsWith("jar: nil") || info == "jar: empty") return
+        val cm = CookieManager.getInstance()
+        for (line in info.split('\n')) {
+            val m = COOKIE_LINE.find(line) ?: continue
+            val name = m.groupValues[1]
+            val value = m.groupValues[2]
+            val domain = m.groupValues[3]
+            val path = m.groupValues[4]
+            val secure = m.groupValues[5].equals("true", ignoreCase = true)
+            if (name.isBlank() || !domain.contains(TARGET)) continue
+            val sb = StringBuilder()
+            sb.append(name).append('=').append(value)
+            if (domain.isNotEmpty()) sb.append("; Domain=").append(domain)
+            if (path.isNotEmpty()) sb.append("; Path=").append(path)
+            if (secure) sb.append("; Secure")
+            try {
+                cm.setCookie("https://$domain/", sb.toString())
+            } catch (_: Exception) {}
+        }
+        cm.flush()
+    }
+}

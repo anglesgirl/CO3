@@ -1,22 +1,28 @@
-name: "Build Android APK"
+name: "Build Android APK (ECH test)"
+
+# 【我方 ECH 测试构建】只走 GitHub Actions，产物仅作私有 artifact 交付
+# 本人测试，**不发布 Release、不推 Latest、不走更新通道**。
+# 同步上游时保留 Go/gomobile 步骤与"只 upload-artifact"策略即可，
+# 上游的发版 workflow（create-release.yml）不在本文件范围内。
 
 on:
-  push:
-  release:
-    types: [created]
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Tag to attach the APK to'
+        description: 'Branch or tag to build (private test only, no release publish)'
         required: true
         type: string
+        default: 'feat/go-ech-proxy-rc2'
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
 
 jobs:
   build-apk:
-    name: Build Android APK
+    name: Build Android APK (ECH test)
     runs-on: ubuntu-latest
 
     steps:
@@ -32,7 +38,7 @@ jobs:
           cache: 'npm'
 
       - name: Install NPM dependencies
-        run: npm i && npm ci
+        run: npm ci
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -42,8 +48,66 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
+
+      - name: Set ANDROID_HOME
+        run: echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> $GITHUB_ENV
+
+      - name: Install Android NDK and CMake
+        run: |
+          sdkmanager "ndk;27.1.12297006" "cmake;3.22.1"
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
-          packages: 'platform-tools'
+          go-version: '1.26.8'   # >=1.26.5: CVE-2026-42505 (ECH 隐私泄漏)
+          cache-dependency-path: ech/go.mod
+
+      - name: Cache Go build (gomobile AAR 编译)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-ech-${{ hashFiles('ech/go.mod') }}-${{ hashFiles('ech/echproxy/*.go') }}
+          restore-keys: |
+            go-ech-${{ hashFiles('ech/go.mod') }}-
+            go-ech-
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle', 'android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+            gradle-
+
+      - name: Build ECH proxy Android AAR (gomobile)
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          cd ech
+          # gomobile bind 需要 x/mobile 作为模块依赖。
+          # 注意：之后**不要**跑 `go mod tidy` —— 它会把这个"源码未直接引用"的
+          # require 清掉，导致下次 bind 失败。
+          go get golang.org/x/mobile/bind@latest
+          mkdir -p ../android/app/libs
+          # -target=android 产出多 ABI 的 aar（gomobile 默认含 arm64/armv7/x86/x86_64）
+          gomobile bind -v -target=android -androidapi 24 \
+            -o ../android/app/libs/echproxy.aar ./echproxy
+          ls -la ../android/app/libs/
+          echo "=== 防回归：Go 导出符号必须在 classes.jar 里 ==="
+          cd ../android/app/libs
+          unzip -p echproxy.aar classes.jar > /tmp/echproxy-classes.jar
+          javap -classpath /tmp/echproxy-classes.jar echproxy.Echproxy \
+            | grep -E "void start|void stop|String jarInfo|String drainLogs|String lastStatus|String fetchTxt|void clearSessionCookies" \
+            || { echo "::error::Go 导出符号缺失（EchProxyCore 将编译失败）"; exit 1; }
+          echo "✅ Echproxy 导出符号齐全（同进程 Go 代理通路可用）"
 
       - name: Generate codegen artifacts
         run: |
@@ -58,23 +122,18 @@ jobs:
       - name: Rename artifacts
         run: |
           APK_DIR=android/app/build/outputs/apk/release
-          mv $APK_DIR/app-arm64-v8a-release.apk   CO3-Android-arm64-v8a.apk
-          mv $APK_DIR/app-armeabi-v7a-release.apk CO3-Android-armeabi-v7a.apk
-          mv $APK_DIR/app-x86-release.apk          CO3-Android-x86.apk
-          mv $APK_DIR/app-x86_64-release.apk       CO3-Android-x86_64.apk
+          ls -la $APK_DIR
+          mkdir -p /tmp/apk
+          for f in $APK_DIR/*.apk; do cp "$f" /tmp/apk/; done
+          ls -la /tmp/apk/
 
-      - name: Upload APK artifacts
+      - name: Upload APK artifacts (private test only)
         uses: actions/upload-artifact@v4
         with:
-          name: CO3-${{ github.sha }}
-          path: CO3-Android-*.apk
+          name: CO3-ECH-test-${{ github.sha }}
+          path: /tmp/apk/*.apk
           retention-days: 30
 
-      - name: Attach APKs to GitHub Release
-        if: github.event_name == 'workflow_dispatch'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.release_tag || github.ref_name }}
-          files: CO3-Android-*.apk
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Notify build result
+        if: always()
+        run: echo "ECH test build completed (private artifact only, no release publish)"

@@ -589,5 +589,9 @@
   "screen_js_error_discord": "Discord",
   "screen_js_error_copy": "Copier",
   "screen_js_error_close": "Fermer l'application",
-  "screen_js_error_recover": "Essayer de récupérer"
+  "screen_js_error_recover": "Essayer de récupérer",
+  "ech_browser_unsupported": "La navigation chiffrée intégrée n'est pas disponible sur cette plateforme",
+  "ech_browser_fail_closed": "Ouverture dans le navigateur système bloquée pour éviter de révéler le domaine en clair",
+  "ech_browser_hint_title": "Avis de page",
+  "ech_browser_hint_ok": "Compris"
 }

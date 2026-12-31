@@ -60,6 +60,9 @@ import { ChapterDAO } from './storage/dao/ChapterDAO';
 import GlobalSearchScreen from './screens/GlobalSearchScreen';
 import { Host } from 'react-native-portalize';
 import WebviewFetcher from './web/WebviewFetcher';
+// 【我方 ECH 接入点】应用内 ECH 浏览器宿主（AO3 域名唯一打开方式，
+// fail-closed 不落系统浏览器）。同步上游时保留 import + 挂载两处即可。
+import { EchBrowserHost } from './components/EchBrowser';
 import MainOnboardScreen from './onboard/MainOnboardScreen';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import './storage/LanguageManager';
@@ -327,6 +330,7 @@ const AppWrapper = () => {
             </SafeAreaProvider>
           </GestureHandlerRootView>
           <WebviewFetcher />
+          <EchBrowserHost />
         </Host>
         <CustomToast currentTheme={currentTheme} />
       </AppContext.Provider>

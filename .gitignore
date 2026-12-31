@@ -77,3 +77,6 @@ yarn-error.log
 # Stakpak session files
 .stakpak/session*
 /dist/
+
+# 【我方 ECH 接入点】gomobile 生成的 AAR（CI 构建产物，不入库）
+android/app/libs/*.aar

@@ -45,7 +45,12 @@ export default async function sendKudo(workId) {
     return true;
   }
 
-  const text = await response.text();
+  // 【我方 ECH 接入点】postUrl 返回 text 字符串（RC2 形状）；旧代码按
+  // response.text() 调用。兼容两种形状，避免改动上游返回结构。
+  const text =
+    typeof response.text === 'string'
+      ? response.text
+      : await response.text();
   if (
     text.includes('Thank you for leaving kudos!') ||
     text.includes('already left kudos')

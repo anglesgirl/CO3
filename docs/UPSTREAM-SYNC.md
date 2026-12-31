@@ -1,0 +1,162 @@
+# CO3 上游同步与 ECH 代理重接指南
+
+本 fork（anglesgirl/CO3）= 上游 tbvns/CO3 最新版 + 我方 Go ECH 代理。
+当前基线：上游 `V0.1.0-RC2`（commit `6f1de33`），分支 `feat/go-ech-proxy-rc2`，
+测试包版本 `V0.1.0-RC2-ech-test`。
+
+设计原则：**我方改动全部隔离成独立模块或明确的接入点**，对上游文件的
+侵入压到最小。每次上游更新后，只需按本文重新接一遍接入点即可恢复。
+
+## 一、模块清单（新增文件，同步时整体保留）
+
+| 路径 | 作用 |
+|---|---|
+| `ech/go.mod`、`ech/go.sum` | Go 模块（go 1.26.8，含 uTLS 依赖） |
+| `ech/echproxy/echproxy.go` | Go ECH 代理核心：127.0.0.1 监听、DoH 解析、ECH 握手、CookieJar、CF IP 三阶段优选入口 |
+| `ech/echproxy/browser.go` | **浏览器指纹统一画像**：uTLS Chrome ClientHello（HelloChrome_131）+ HTTP 头归一化 |
+| `ech/echproxy/preferred.go` | Cloudflare IP 三阶段优选（采样→延迟→测速，缓存 12h） |
+| `android/app/src/main/java/com/co3/ech/` | Kotlin 侧：`EchProxyCore`（Go 运行时门面+端口落盘+前台恢复）、`LocalEchProxy`（WebView 端口门面+URL 改写）、`ReactNativeEchFactory`（RN OkHttp 工厂，端口失效自愈、失败绝不直连）、`EchProxyForegroundObserver`（前台恢复）、`CoWebViewHelper`（WebView 子请求拦截）、`EchWebViewManager`（应用内浏览器+登录桥）、`EchProxyModule`（`NativeModules.EchProxy`）、`EchWebViewPackage`、`EchHosts`（受保护域名判定） |
+| `android/app/src/main/java/com/co3/CoCookieModule.kt` | CookieManager RN 桥（模块名 `CoCookieModule`） |
+| `android/app/src/main/java/com/co3/CoDiagModule.kt` | 诊断 RN 桥（模块名 `CoDiag`） |
+| `android/app/src/main/java/com/co3/Diagnostics.kt` | 原生诊断（依赖 coroutines） |
+| `android/app/src/main/res/xml/network_security_config.xml` | 明文仅放行 127.0.0.1/localhost |
+| `android/app/src/main/res/xml/file_paths.xml` | FileProvider 路径（诊断导出） |
+| `main/web/echKy.js` | JS 侧 ECH 入口：默认 Cloudflare Gateway DoH、内置 ECH 公钥快照、30s 冷却重试；iOS 链路用，Android 业务请求主要走 RN 工厂 |
+| `main/web/ao3Transport.js` | AO3 唯一业务传输门面（Android 裸 ky 靠 RN 工厂拦截，iOS 走 echKy） |
+| `main/components/EchBrowser/index.jsx` | 应用内 ECH 浏览器宿主 + `openEchBrowser`（AO3 域名唯一打开方式，fail-closed） |
+| `main/utils/diag.js` | JS→原生诊断转发 |
+| `main/utils/remoteLog.js` | 远程诊断上报 |
+| `main/utils/analytics.js` | Firebase Analytics 惰性打点（缺失静默） |
+| `main/utils/logExport.js` | 诊断日志导出 |
+| `main/web/account/accountIdentity.js` | 登录后真实用户名/pseud 解析 |
+
+## 二、对上游文件的接入点（同步时逐项核对，改动都很小）
+
+以下文件是上游原有文件，我方只做了带 `【我方 ECH 接入点】` 注释的最小改动。
+同步上游新版时，以上游新版为准重做这些小改动，**不要整文件覆盖**。
+
+1. **`android/app/src/main/java/com/co3/MainApplication.kt`**
+   - `getPackages()` 增加 `EchWebViewPackage()` 与匿名 `ReactPackage`
+     （注册 `CoCookieModule`、`CoDiagModule`）。
+   - `onCreate()` 在 `loadReactNative` **之前**只注册 OkHttp 工厂
+     （`OkHttpClientProvider.setOkHttpClientFactory(ReactNativeEchFactory())`，
+     反射调用，不触发 native 初始化）；`Diagnostics.initialize(this)`；
+     注册 `EchProxyForegroundObserver`。
+   - `loadReactNative` **之后**：Fresco 兜底初始化（try 包裹）+ 后台线程
+     `LocalEchProxy.start()`。⚠️ 绝不能在 `loadReactNative` 之前碰 Go aar，
+     否则 Fresco 未初始化会启动即崩（旧版真机教训）。
+2. **`android/app/build.gradle`**：加 `libs/echproxy.aar`、`androidx.core:core:1.13.1`、
+   `kotlinx-coroutines-android:1.8.1` 依赖；`versionCode` 递增；
+   `versionName` 改为 `<上游版本>-ech-test`；`packagingOptions.jniLibs.useLegacyPackaging=true`。
+   `applicationId` 保持上游 `com.co3`（测试包阶段不改独立包名）。
+3. **`android/app/src/main/AndroidManifest.xml`**：`application` 加
+   `networkSecurityConfig` + `extractNativeLibs="true"`；加 FileProvider
+   （authorities=`${applicationId}.fileprovider`）。
+4. **`main/app.jsx`**：import `EchBrowserHost` 并在 `<WebviewFetcher />` 旁挂载一次。
+5. **`main/web/WebviewFetcher.jsx`**：新增导出 `isEchProtectedUrl(url)` 与
+   `EchFailClosedError`；`fetchViaWebView`/`postViaWebView` 对受保护域
+   （`archiveofourown.org` 及子域）直接 reject（fail-closed）。注意：原生
+   `EchWebView`（EchBrowser）不受此限制，走的是 Kotlin 拦截链。
+6. **`main/web/requestManager.js`**：主路改走 `ao3Transport`（GET 用 `ao3Text`，
+   POST 用 `ao3Request`）；`isCFMode`/`enableCFMode` 对受保护域 fail-closed；
+   CF 挑战/超时时受保护域不回退 WebView、如实抛错，非保护域保留上游
+   WebView 回退；保留上游 `checkSessionExpiry` 与 `postUrl` 返回形状
+   `{ok,status,statusText,url,text}`。
+7. **`main/screens/more/LoginScreen.jsx`**：找回密码/邀请链接改用
+   `openEchBrowser(...)`，删除 `Linking` 导入。
+8. **`main/web/account/login.js`**：整体采用我方登录实现（HAR 对齐的
+   Origin/Referer/urlencoded 表单、真实用户名解析），但**保留上游
+   `LoginError` 契约**（`code === 'BAD_CREDENTIALS'`），LoginScreen 依赖它。
+   同步时若上游改了登录流程，需合并这两点。
+9. **`main/web/account/fetchAuthenticityToken.js`**：我方实现（含
+   `fetchLoginFormFields` 返回 `{token, commit}` 与页面语言配套的 commit）。
+   注意保留上游导出的 `fetchLoginAuthenticityToken` 兼容名。
+10. **`main/storage/Credentials.js`**：新增 `hasUserCredentials`、`getPseud`、
+    `setPseudOnly`、`deletePseudOnly`、`setUsernameOnly` 等；`deleteCredsToken`
+    走原生清 Cookie。同步时核对上游是否改了存储结构。
+11. **`main/web/other/kudoRequest.js`**：一处适配——`postUrl` 返回 `text`
+    字符串，旧代码按 `response.text()` 调用，改成双形状兼容。上游若修了
+    自身不一致，此处可删除。
+12. **`main/constant.js`**：`co3Version` 改为 `<上游版本>-ech-test`。
+13. **`languages/en.json`、`zh-CN.json`、`fr.json`**：各补 4 个 key
+    （`ech_browser_unsupported`、`ech_browser_fail_closed`、
+    `ech_browser_hint_title`、`ech_browser_hint_ok`）。fr 无旧版译文，
+    本轮为新译，同步时以英/中为准校对。
+14. **`.github/workflows/android-build.yml`**：私有测试构建——Go 1.26.8 +
+    gomobile bind 生成 `echproxy.aar` + 导出符号防回归检查 +
+    `assembleRelease` + **只 upload-artifact**。禁止发布 Release、
+    禁止推 Latest、禁止走更新通道。上游发版在 `create-release.yml`，
+    不要混用。
+15. **`.gitignore`**：排除 `android/app/libs/*.aar`。
+
+## 三、登录 WebView 模式（必须原样保留，不要改直连）
+
+1. 页面入口：`EchWebViewManager.setSourceUrl` 把
+   `https://archiveofourown.org/...` 改写为 `http://127.0.0.1:<port>/...`；
+   代理未就绪时 fail-closed 加载 `about:blank`，绝不直连。
+2. 子请求：`CoWebViewHelper.intercept`——127/localhost 放行、登录 POST
+   放行给 JS 桥、其余 GET 重写到本地 Go 代理、失败重试 1 次、受保护域
+   失败回 502（fail-closed）、非保护域放行回 WebView。
+3. 注入脚本：`injectLocalRewrite`（幂等 `window.__coLocalRewrite`）改写
+   页内 fetch/XHR/location 到 127 地址。
+4. 登录提交：`CoBridge.postLogin` 用不跟随重定向的 OkHttp POST 到本地
+   代理（Referer/Origin 保持 `https://archiveofourown.org`、`return_to=%2F`），
+   读 302 的 `user_credentials` 判成功，双写 CookieManager（原 URL +
+   `https://archiveofourown.org/`），emit `LoginSuccess`。
+5. Cookie 同步：页面加载完成后 `EchProxyCore.syncCookiesToCookieManager`
+   把 Go jar 的 AO3 域 cookie 同步进 CookieManager（host-only 改写后的
+   127 域 cookie 浏览器能收、AO3 域供登录态识别，两份并存）。
+
+## 四、后台被杀恢复（不做前台服务保活、不做 SNI 切片）
+
+- Go 代理同进程内嵌（gomobile aar），进程死则代理死，**不做常驻保活**。
+- `EchProxyCore` 把端口/DoH/IP 参数落盘（SharedPreferences `co3_ech_proxy`）；
+  进程重启后优先复用同一端口（被占才换新），已加载页面里的 127 地址尽量有效。
+- 切回前台：`EchProxyForegroundObserver`（ProcessLifecycleOwner onStart）
+  自动 `ensureRunningOnForeground()` 用上次参数重新拉起。
+- 请求时兜底：`ReactNativeEchFactory` 拦截器发现端口失效时自愈拉起；
+  拉起失败抛 `IOException` 报错，**绝不放行直连** AO3（避免明文 SNI）。
+- 不实现 SNI 切片/分段发送兜底，只走 Go ECH 主路径（ECH 最稳）；
+  非 AS13335 域名走普通 TLS over DoH 地址（仍绕开被污染的系统 DNS）。
+
+## 五、浏览器指纹（TLS + HTTP 头）
+
+- TLS：uTLS `HelloChrome_131`——cipher/扩展顺序、supported groups、
+  key shares、ALPN(h2, http/1.1)、GREASE、ECH 扩展与真 Chrome 131 对齐
+  （JA3/JA4 层面）。ECH 时 `MinVersion=TLS13`；`ECHAccepted` 与
+  `retry_configs` 逻辑保留（主域名 ECH 失败不降级普通 TLS，避免挑战页死循环）。
+- HTTP 头：Go 侧 `normalizeBrowserHeaders` 统一归一——UA 与 Sec-CH-UA*
+  与 ClientHello 同为 131；Accept/Accept-Language/Sec-Fetch-* 缺失时按
+  浏览器惯例补齐；删除 Go/OkHttp 特征头（Accept-Encoding 手写值、
+  X-Forwarded-*）。WebView 已有 Sec-Fetch-* 时保留真实取值。
+- 登录页显式写的 UA 同样用 Chrome 131 Android 画像，最终以 Go 归一为准，
+  两条链路（WebView / RN）不互相矛盾。
+- 已知残留（接受，不做绕过）：Go `net/http` 的 HTTP/2 SETTINGS 帧与
+  HPACK 头顺序仍是 Go 栈特征；页内 JS 的 `navigator` 指纹仍是 Android
+  WebView。AO3 对非浏览器流量敏感、真浏览器偶尔也会被判机器人，
+  本实现不硬编码绕挑战逻辑，遇到挑战如实报错。
+
+## 六、以后同步上游的步骤
+
+1. `git fetch upstream`，确认上游最新 tag/commit，记录基线。
+2. 从新上游切新分支（或 merge upstream），先解决上游自身变更。
+3. 整体保留第一节的独立模块文件（`ech/`、Kotlin `ech/` 包、JS 新增文件）。
+4. 按第二节清单逐项重做 15 处接入点小改动（都带 `【我方 ECH 接入点】` 注释，
+   全仓搜索即可定位）。
+5. 更新 `versionName`/`co3Version`/`versionCode`。
+6. 本地只做语法检查：`go build ./... && go vet ./...`（在 `ech/` 下）、
+   JS 用 `node --check`；**禁止本地编译 APK**（只走 GitHub Actions）。
+7. 推送分支，用连接器 gh 触发 `android-build.yml`（workflow_dispatch，
+   `release_tag` 填分支名），等 gomobile 符号门禁与构建通过。
+8. 下载私有 artifact 校验文件名/大小/SHA256，确认未发布 Release。
+9. 真机验证重点：冷启动登录（WebView 127 模式）、切后台被杀后切回前台
+   恢复、点「找回密码」走应用内浏览器、kudos/bookmarks/markedLater POST。
+
+## 七、常见坑
+
+- `loadReactNative` 之前绝不碰 Go aar（Fresco 未初始化启动即崩）。
+- gomobile bind 后不要在 `ech/` 跑 `go mod tidy`（会清掉 x/mobile require）。
+- `npm ci` 依赖 lockfile；上游改了依赖需重新生成 lockfile 再提交。
+- 远程 TXT 配置下发已永久移除，不要加回；配置走 app 内设置
+  （echKy 的 `setDoh`/`setCustomIPs`）。
+- Go 版本必须 ≥1.26.5（CVE-2026-42505 ECH 隐私泄漏修复），CI 用 1.26.8。

@@ -1,7 +1,6 @@
 import React, { useContext, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Linking,
   Modal,
   ScrollView,
   StyleSheet,
@@ -28,6 +27,9 @@ import { useTranslation } from 'react-i18next';
 import { useNavigation } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { AppContext } from '../../app';
+// 【我方 ECH 接入点】找回密码/邀请链接必须走应用内 ECH 浏览器，
+// 不能 Linking.openURL 交系统浏览器（明文 SNI 泄漏）。
+import { openEchBrowser } from '../../components/EchBrowser';
 
 const SESSION_PLACEHOLDER = 'cookie-jar';
 
@@ -186,11 +188,11 @@ const LoginScreen = ({ route }) => {
   };
 
   const openForgotPassword = () => {
-    Linking.openURL('https://archiveofourown.org/users/password/new');
+    openEchBrowser('https://archiveofourown.org/users/password/new');
   };
 
   const openGetInvited = () => {
-    Linking.openURL('https://archiveofourown.org/invite_requests');
+    openEchBrowser('https://archiveofourown.org/invite_requests');
   };
 
   if (validating) {

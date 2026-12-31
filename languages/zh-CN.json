@@ -579,5 +579,9 @@
   "component_rule_edit_case_sensitive": "区分大小写",
   "component_rule_edit_regex": "使用正则表达式",
   "component_rule_edit_case_sensitive_label": "区分大小写",
-  "component_rule_edit_regex_label": "正则表达式"
+  "component_rule_edit_regex_label": "正则表达式",
+  "ech_browser_unsupported": "当前平台不支持应用内加密浏览",
+  "ech_browser_fail_closed": "为保护隐私，已阻止改用系统浏览器打开（那会暴露明文域名）",
+  "ech_browser_hint_title": "页面提示",
+  "ech_browser_hint_ok": "知道了"
 }

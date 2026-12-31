@@ -5,12 +5,42 @@ import WebView from 'react-native-webview';
 const queue = [];
 let triggerNext = null;
 
+// 【我方 ECH 接入点】ECH 保护域名判定：与原生 EchHosts.kt 保持一致
+// （archiveofourown.org 及子域）。标准 react-native-webview 没有
+// shouldInterceptRequest，走它直连会明文暴露 SNI —— 受保护域一律
+// fail-closed 拒绝；真正的应用内浏览走原生 EchWebView（EchBrowser）。
+const ECH_PROTECTED_HOSTS = new Set(['archiveofourown.org']);
+
+export function isEchProtectedUrl(url) {
+  try {
+    const host = new URL(String(url)).hostname.toLowerCase();
+    return (
+      ECH_PROTECTED_HOSTS.has(host) || host.endsWith('.archiveofourown.org')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export class EchFailClosedError extends Error {
+  constructor(url) {
+    super(`ECH_FAIL_CLOSED: ${String(url).slice(0, 80)}`);
+    this.name = 'EchFailClosedError';
+    this.code = 'ECH_FAIL_CLOSED';
+    this.url = url;
+  }
+}
+
 function enqueue(item) {
   queue.push(item);
   triggerNext?.();
 }
 
 export function fetchViaWebView(url, { cfWarning = false } = {}) {
+  // fail-closed：受保护域绝不走标准 WebView 直连（明文 SNI 泄漏）。
+  if (isEchProtectedUrl(url)) {
+    return Promise.reject(new EchFailClosedError(url));
+  }
   return new Promise((resolve, reject) =>
     enqueue({ url, resolve, reject, cfWarning, method: 'GET' }),
   );
@@ -20,6 +50,9 @@ export function postViaWebView(
   url,
   { body = null, headers = {}, cfWarning = false } = {},
 ) {
+  if (isEchProtectedUrl(url)) {
+    return Promise.reject(new EchFailClosedError(url));
+  }
   return new Promise((resolve, reject) =>
     enqueue({ url, resolve, reject, cfWarning, method: 'POST', body, headers }),
   );

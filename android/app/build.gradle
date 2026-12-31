@@ -25,11 +25,19 @@ android {
 
     namespace "com.co3"
     defaultConfig {
+        // 【我方 ECH 接入点】保持上游 applicationId com.co3 不变（与上游测试包
+        // 同包名，方便对比；正式发布时再改为独立 applicationId）。
+        // gomobile 产出的 .so 需解压安装（见下方 packagingOptions）。
         applicationId "com.co3"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 21
-        versionName "V0.1.0-RC1"
+        versionCode 22
+        // ECH 测试包标识：上游版本 + ech-test 后缀，与上游 RC2 正式包区分。
+        versionName "V0.1.0-RC2-ech-test"
+        ndk {
+            // Go aar 以 .so 形式进包，需把 abiFilters 与 splits 对齐由 CI 决定；
+            // 此处不强制（gomobile 默认含全部 ABI）。
+        }
     }
 
     splits {
@@ -38,6 +46,13 @@ android {
             reset()
             include(*abisToBuild)
             universalApk universalOnly
+        }
+    }
+
+    packagingOptions {
+        // Go .so 未压缩存储，避免安装时解压失败（extractNativeLibs 等价）。
+        jniLibs {
+            useLegacyPackaging true
         }
     }
 
@@ -78,6 +93,14 @@ dependencies {
     implementation "com.facebook.react:react-android"
     implementation "androidx.work:work-runtime:2.11.2"
     implementation "androidx.lifecycle:lifecycle-process:2.11.0"
+    // 【我方 ECH 接入点】FileProvider：诊断日志分享导出用（CoDiagModule）。
+    implementation "androidx.core:core:1.13.1"
+    // 【我方 ECH 接入点】Go ECH 代理（同进程内嵌）：ech/echproxy 由 CI 的
+    // gomobile 步骤 bind 生成 android/app/libs/echproxy.aar（见 android-build.yml）。
+    // 本地无此文件时 Gradle 配置阶段会缺失 —— 只走 GitHub Actions 构建，符合预期。
+    implementation files('libs/echproxy.aar')
+    // 【我方 ECH 接入点】Diagnostics.kt 使用协程（RN 传递依赖版本不稳定，显式声明）。
+    implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1"
 
     if (hermesEnabled.toBoolean()) {
         implementation("com.facebook.react:hermes-android")
