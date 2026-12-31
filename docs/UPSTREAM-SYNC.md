@@ -118,6 +118,18 @@
   拉起失败抛 `IOException` 报错，**绝不放行直连** AO3（避免明文 SNI）。
 - 不实现 SNI 切片/分段发送兜底，只走 Go ECH 主路径（ECH 最稳）；
   非 AS13335 域名走普通 TLS over DoH 地址（仍绕开被污染的系统 DNS）。
+- **ECH 受保护域 fail-closed（2026-12-31 修复，真机日志
+  `plain TLS handshake failed`）**：主域名 `archiveofourown.org`
+  （含 `www.` 子域，`isProtectedHost` 按 Start 传入的 `primaryTarget`
+  判定）在 ECH 未就绪/握手失败时**绝不降级普通 TLS**。`hostDialContext`
+  对受保护域逐个候选 IP 试 ECH（含 server `retry_configs` 兜底），
+  全失败后 `refreshECHConfig` 强制绕缓存刷新（DoH 多端点 →
+  operator fallback → 内置快照）再逐 IP 重试一轮，仍失败报错。
+  AS13335 非受保护上游仍保留降级普通 TLS。同步上游时勿把受保护域
+  重新并入通用降级路径。内置 ECH 快照当前值：
+  `AEX+DQBBBwAgACCjEKzlDEJNn3CKVoEc7NJt0HJP+pGvenoJZv4RGC2aIgAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA=`
+  （2026-12-31 经 cloudflare-dns.com / one.one.one.one / dns.google /
+  pieqllv9i7 网关四端点核对；旧快照已轮换失效，过期以真机握手为准）。
 
 ## 五、浏览器指纹（TLS + HTTP 头）
 

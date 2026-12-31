@@ -70,6 +70,10 @@ var (
 	hostConfs  = map[string]*hostConf{}
 	activeDoH  string
 	activeInse bool
+	// primaryTarget 是 Start 传入的主目标（AO3）。它与子域一律视为
+	// ECH 受保护域：ECH 未就绪/失败时绝不降级明文 SNI 普通 TLS，
+	// 必须 fail-closed 并刷新 ECH 配置后重试（2026-12-31 真机日志定位）。
+	primaryTarget string
 
 	// cachePath 是 ECHConfigList 的磁盘缓存位置(5h TTL),由 Start 传入。
 	// 首次从 cloudflare-ech.com / 目标 HTTPS ech= / server retry_configs 获取后
@@ -411,7 +415,9 @@ func Start(listen, target, echB64, doh, ipList, cpArg string, insecure bool) err
 	// Generic mode: each requested host is resolved lazily. echB64 is an
 	// operator-published fallback ECHConfigList for AS13335 targets whose own
 	// HTTPS record has no ech= parameter.
-	_ = target
+	hostsMu.Lock()
+	primaryTarget = strings.ToLower(strings.TrimSpace(target))
+	hostsMu.Unlock()
 	cachePathMu.Lock()
 	cachePath = cpArg
 	cachePathMu.Unlock()
@@ -930,70 +936,122 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 
 		// uTLS Chrome ClientHello（见 browser.go）：cipher/扩展顺序、
 		// supported_groups、key shares、GREASE、ECH 扩展与真 Chrome 对齐。
-		var echList []byte
-		if hc.as13335 && len(hc.ech) > 0 {
-			echList = hc.ech
-		}
-		cfg := newChromeTLSConfig(host, echList, insecure, nil)
-		// ECH 可用则优先 ECH 握手;失败兜底一次(retry_configs)并缓存;
-		// 再失败降级普通 TLS(保护性降级,至少保证连通性)。
-		hctx, cancel := context.WithTimeout(ctx, dialTimeout)
-		defer cancel()
-
-		tc := browserTLSClient(raw, cfg)
-		err = tc.HandshakeContext(hctx)
-		if err != nil {
-			var rej *utls.ECHRejectionError
-			// ECH 被拒且服务器给了 retry_configs:兜底一次,并缓存该配置。
-			if hc.as13335 && errors.As(err, &rej) && len(rej.RetryConfigList) > 0 {
-				raw.Close()
-				setConfigInfo("%d bytes for %s, source: server retry_configs (cached)", len(rej.RetryConfigList), host)
-				// 缓存兜底配置,下次直接用它握手。
-				cachePathMu.RLock()
-				cp := cachePath
-				cachePathMu.RUnlock()
-				storePublicECHCache(cp, host, rej.RetryConfigList)
-				hc.ech = append([]byte(nil), rej.RetryConfigList...)
-				raw, retryErr := d.DialContext(ctx, "tcp", cands[0])
-				if retryErr != nil {
-					return nil, fmt.Errorf("%s retry dial failed: %w", host, retryErr)
+		// 2026-12-31 修复（真机日志 "plain TLS handshake failed"）：
+		// 主域名此前与次级上游共用本函数，ECH 失败后三处降级普通 TLS，
+		// 且只试第一个连通 IP、失败不换 IP、不刷新配置。改为：
+		//   - 受保护域（isProtectedHost）：ECH 失败绝不降级普通 TLS；
+		//     依次换候选 IP 逐个试 ECH 握手，含 server retry_configs 兜底；
+		//     全部失败后强制刷新 ECH 配置（绕缓存）再逐 IP 重试一轮，
+		//     仍失败则 fail-closed 返回错误，绝不暴露明文 SNI。
+		//   - 非 AS13335 次级上游：普通 TLS（无 ECH 可言）。
+		//   - AS13335 非受保护上游：ECH 失败保留降级普通 TLS 兜底连通性。
+		protected := isProtectedHost(host)
+		echAttempt := func(candidate string, echList []byte) (net.Conn, error, *utls.ECHRejectionError) {
+			r, derr := d.DialContext(ctx, "tcp", candidate)
+			if derr != nil {
+				return nil, derr, nil
+			}
+			cfg := newChromeTLSConfig(host, echList, insecure, nil)
+			hctx, cancel := context.WithTimeout(ctx, dialTimeout)
+			tc := browserTLSClient(r, cfg)
+			herr := tc.HandshakeContext(hctx)
+			cancel()
+			if herr != nil {
+				r.Close()
+				var rej *utls.ECHRejectionError
+				if errors.As(herr, &rej) {
+					return nil, herr, rej
 				}
-				// 显式构造 retry 配置(不复制含锁的 cfg),仅替换 ECH 配置。
-				retryConfig := newChromeTLSConfig(host, rej.RetryConfigList, insecure, nil)
-				retryCtx, retryCancel := context.WithTimeout(ctx, dialTimeout)
-				retryConn := browserTLSClient(raw, retryConfig)
-				retryErr = retryConn.HandshakeContext(retryCtx)
-				retryCancel()
-				if retryErr == nil && retryConn.ConnectionState().ECHAccepted {
+				return nil, herr, nil
+			}
+			if len(echList) > 0 && !tc.ConnectionState().ECHAccepted {
+				r.Close()
+				return nil, errors.New("ECH not accepted by server"), nil
+			}
+			return tc, nil, nil
+		}
+		if !hc.as13335 {
+			// 非 Cloudflare 上游：无 ECH，普通 TLS over DoH 地址。
+			if conn, herr, _ := echAttempt(dialedIP, nil); herr == nil {
+				return conn, nil
+			} else {
+				noteLog("plain TLS via %s failed for non-ECH host %s: %v", dialedIP, host, herr)
+				return plainTLSHandshake(ctx, host, d, cands, insecure, false)
+			}
+		}
+		// AS13335：ECH 主路径。当前配置为空（未拉到）时受保护域先强制刷新一次。
+		echList := append([]byte(nil), hc.ech...)
+		if len(echList) == 0 && protected {
+			noteLog("protected host %s has no ECH config; forcing refresh before handshake", host)
+			if b, src := refreshECHConfig(host); len(b) > 0 {
+				echList = b
+				hc.ech = append([]byte(nil), b...)
+				setConfigInfo("%d bytes for %s, source: %s", len(b), host, src)
+			}
+		}
+		raw.Close() // 并发优选胜出的裸连接作废，下方按候选顺序逐个 ECH 拨号（与原 retry 路径一致）
+		ordered := cands
+		if dialedIP != "" {
+			ordered = append([]string{dialedIP}, cands...)
+		}
+		tryRound := func(list []byte) (net.Conn, error) {
+			var lastErr error
+			for _, cand := range ordered {
+				conn, herr, rej := echAttempt(cand, list)
+				if herr == nil {
+					if len(list) > 0 {
+						hc.ech = append([]byte(nil), list...)
+					}
+					setShakeInfo("ok via %s ECHAccepted=true dial=%s", orNone(configInfo), cand)
+					return conn, nil
+				}
+				lastErr = herr
+				noteLog("ECH handshake via %s failed for %s: %v", cand, host, herr)
+				// 服务器给了 retry_configs：用新公钥在同一候选上兜底一次并缓存。
+				if rej != nil && len(rej.RetryConfigList) > 0 {
+					cachePathMu.RLock()
+					cp := cachePath
+					cachePathMu.RUnlock()
+					storePublicECHCache(cp, host, rej.RetryConfigList)
 					hc.ech = append([]byte(nil), rej.RetryConfigList...)
-					setShakeInfo("ok via %s ECHAccepted=true source=server retry_configs", cands[0])
-					return retryConn, nil
+					setConfigInfo("%d bytes for %s, source: server retry_configs (cached)", len(rej.RetryConfigList), host)
+					if conn2, herr2, _ := echAttempt(cand, rej.RetryConfigList); herr2 == nil {
+						hc.ech = append([]byte(nil), rej.RetryConfigList...)
+						setShakeInfo("ok via %s ECHAccepted=true source=server retry_configs dial=%s", cand, cand)
+						return conn2, nil
+					} else {
+						lastErr = herr2
+						noteLog("ECH retry_configs handshake via %s failed for %s: %v", cand, host, herr2)
+					}
 				}
-				raw.Close()
-				// 兜底也失败 → 降级普通 TLS。
-				setShakeInfo("ECH retry failed for %s; downgrading to plain TLS: %v", host, retryErr)
-				return plainTLSHandshake(ctx, host, d, cands, insecure, hc.as13335 && len(hc.ech) > 0)
 			}
-			raw.Close()
-			// ECH 握手失败(非 retry 场景)→ 降级普通 TLS。
-			if hc.as13335 && len(hc.ech) > 0 {
-				setShakeInfo("ECH handshake failed for %s; downgrading to plain TLS: %v", host, err)
-				return plainTLSHandshake(ctx, host, d, cands, insecure, true)
-			}
-			return nil, fmt.Errorf("%s handshake failed: %w", host, err)
+			return nil, lastErr
 		}
-		if hc.as13335 && !tc.ConnectionState().ECHAccepted {
-			raw.Close()
-			// ECH 配置被服务器忽略(未接受)→ 降级普通 TLS。
-			setShakeInfo("ECH not accepted for %s; downgrading to plain TLS", host)
+		if conn, herr := tryRound(echList); herr == nil {
+			return conn, nil
+		} else if protected {
+			// 受保护域：强制刷新 ECH 配置（绕缓存：DoH 多端点 → 内置快照）后
+			// 逐 IP 再试一轮；仍失败 fail-closed，绝不降级普通 TLS。
+			setShakeInfo("ECH failed for protected host %s (%v); forcing ECH config refresh and retrying all candidates", host, herr)
+			noteLog("protected host %s ECH round failed: %v; refreshing ECH config", host, herr)
+			fresh, src := refreshECHConfig(host)
+			if len(fresh) > 0 {
+				hc.ech = append([]byte(nil), fresh...)
+				setConfigInfo("%d bytes for %s, source: %s", len(fresh), host, src)
+				if conn2, herr2 := tryRound(fresh); herr2 == nil {
+					return conn2, nil
+				} else {
+					setShakeInfo("FAILED protected host %s after ECH refresh (source=%s): %v; refusing plain TLS fallback", host, src, herr2)
+					return nil, fmt.Errorf("ECH handshake failed for protected host %s after config refresh (source=%s): %w (plain TLS fallback DISABLED)", host, src, herr2)
+				}
+			}
+			setShakeInfo("FAILED protected host %s: no ECH config after refresh: %v; refusing plain TLS fallback", host, herr)
+			return nil, fmt.Errorf("ECH handshake failed for protected host %s and no ECH config available after refresh: %w (plain TLS fallback DISABLED)", host, herr)
+		} else {
+			// AS13335 非受保护上游：保留降级普通 TLS 兜底连通性（原行为）。
+			setShakeInfo("ECH handshake failed for %s; downgrading to plain TLS: %v", host, herr)
 			return plainTLSHandshake(ctx, host, d, cands, insecure, true)
 		}
-		if hc.as13335 {
-			// 2026-08-15: 记录实际连接的边缘 IP —— 1034(Edge IP Restricted)
-			// 排查需要知道连了哪个候选(官方解析 vs DoH端点 162.159.36.x)。
-			setShakeInfo("ok via DoH ECHAccepted=true source=%s dial=%s", orNone(configInfo), dialedIP)
-		}
-		return tc, nil
 	}
 }
 
@@ -1151,7 +1209,7 @@ func echDialContext(sni string, echList []byte, cachePath string, insecure bool)
 			if err != nil {
 				lastErr = err
 				noteLog("dial %s failed: %v", dialed, err)
-			continue
+				continue
 			}
 
 			// Chrome ClientHello + ECH（ECH 要求 TLS1.3，newChromeTLSConfig
@@ -1534,7 +1592,13 @@ const cloudflareECHHost = "cloudflare-ech.com"
 // 导致公共 ECH 公钥拉不到、缓存填充不了。内置后即使 DoH 全挂,AS13335 主机
 // 仍能用这份公钥发起 ECH 握手;公钥轮换由服务器 retry_configs 兜底(握手被拒
 // 时自动用新公钥重试),内置值过期无害。2026-08-13 抓取自 cloudflare-ech.com。
-const builtinCFECHConfigB64 = "AEX+DQBBNAAgACCyup0GYiVj1Iph45mjgzNuuKu0qMra6LGPbZVfMTXgJwAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
+// 2026-12-31 更新:旧快照(AEX+DQBBNAAgACCyup0...)已轮换失效——沙箱实测
+// 旧公钥握手报证书校验失败(服务端回落到 cloudflare-ech.com 证书),
+// 新公钥 ECHAccepted=true。当前值经 cloudflare-dns.com / one.one.one.one /
+// dns.google / pieqllv9i7.cloudflare-gateway.com 四端点交叉核对一致
+// (archiveofourown.org 与 cloudflare-ech.com 同值)。注意:沙箱在境外,
+// 电信网络可达性仍需真机复测。
+const builtinCFECHConfigB64 = "AEX+DQBBBwAgACCjEKzlDEJNn3CKVoEc7NJt0HJP+pGvenoJZv4RGC2aIgAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
 
 // builtinDoHHostIPs 是 Cloudflare Gateway DoH 端点域名当前解析的 IP 快照
 // (2026-08-13 实测 pieqllv9i7.cloudflare-gateway.com → 162.159.36.5/20)。
@@ -1599,6 +1663,57 @@ func loadECHConfigWithFallbacks(host, doh string) ([]byte, string) {
 	return nil, "no ECHConfigList available"
 }
 
+// isProtectedHost 判断 host 是否为 ECH 受保护域：Start 传入的主目标
+// 本身或其子域（AO3 为 archiveofourown.org 与 www.archiveofourown.org）。
+// 受保护域绝不降级明文 SNI 普通 TLS——降级会暴露真实 SNI 触发
+// Cloudflare Challenge 死循环（echDialContext 旧注释，2026-12-31 真机
+// 日志 "plain TLS handshake failed" 证明通用路径曾违反此约束）。
+func isProtectedHost(host string) bool {
+	hostsMu.Lock()
+	root := primaryTarget
+	hostsMu.Unlock()
+	h := strings.ToLower(strings.TrimSpace(host))
+	if root == "" {
+		return h == "archiveofourown.org" || strings.HasSuffix(h, ".archiveofourown.org")
+	}
+	return h == root || strings.HasSuffix(h, "."+root)
+}
+
+// refreshECHConfig 强制绕过磁盘缓存重新拉取 ECH 配置（cloudflare-ech.com →
+// 目标自身 ech= → operator fallback → 内置快照），并落盘更新缓存。
+// ECH 握手失败（证书校验失败/未接受/被拒无 retry）后调用，返回新配置。
+// 注意：内置快照本身也可能已被轮换失效，刷新后仍须以握手结果为准。
+func refreshECHConfig(host string) ([]byte, string) {
+	hostsMu.Lock()
+	doh := activeDoH
+	hostsMu.Unlock()
+	cachePathMu.RLock()
+	cp := cachePath
+	cachePathMu.RUnlock()
+	if doh != "" {
+		if b, err := fetchECHViaDoH(cloudflareECHHost, doh); err == nil && len(b) > 0 {
+			storePublicECHCache(cp, host, b)
+			return b, "cloudflare-ech.com (forced refresh)"
+		}
+		if b, err := fetchECHViaDoH(host, doh); err == nil && len(b) > 0 {
+			storePublicECHCache(cp, host, b)
+			return b, "target HTTPS ech= (forced refresh)"
+		}
+	}
+	mu.Lock()
+	fb := append([]byte(nil), fallbackECH...)
+	mu.Unlock()
+	if len(fb) > 0 {
+		storePublicECHCache(cp, host, fb)
+		return fb, "operator fallback (forced refresh)"
+	}
+	if b, err := base64.StdEncoding.DecodeString(builtinCFECHConfigB64); err == nil && len(b) > 0 {
+		storePublicECHCache(cp, host, b)
+		return b, "built-in cloudflare public key (forced refresh)"
+	}
+	return nil, "no ECHConfigList available after refresh"
+}
+
 func loadECHConfig(host, echB64, doh, cachePath string) ([]byte, string, error) {
 	if strings.TrimSpace(echB64) != "" {
 		b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(echB64))
@@ -1623,12 +1738,12 @@ func loadECHConfig(host, echB64, doh, cachePath string) ([]byte, string, error) 
 }
 
 func tlsVersionName(v uint16) string {
-switch v {
-case utls.VersionTLS13:
-return "1.3"
-case utls.VersionTLS12:
-return "1.2"
-default:
-return fmt.Sprintf("0x%04x", v)
-}
+	switch v {
+	case utls.VersionTLS13:
+		return "1.3"
+	case utls.VersionTLS12:
+		return "1.2"
+	default:
+		return fmt.Sprintf("0x%04x", v)
+	}
 }
