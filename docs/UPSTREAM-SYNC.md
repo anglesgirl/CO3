@@ -82,6 +82,24 @@
     （`ech_browser_unsupported`、`ech_browser_fail_closed`、
     `ech_browser_hint_title`、`ech_browser_hint_ok`）。fr 无旧版译文，
     本轮为新译，同步时以英/中为准校对。
+16. **ECH 未覆盖出口收口（2026-12-31 审计修复批）**：上游原有文件
+    恢复我方接线，同步时逐项核对——
+    - `main/web/download/NativeDownload.js`：经 `echFetch` 走本地代理下载
+      （fail-closed + 3 次重试），禁止裸 `RNFS.downloadFile` 直连 AO3。
+    - `main/screens/workScreen.jsx`：`handleNativeDownload` 改调
+      `nativeDownload`（惰性 require）；作品页“在浏览器打开”走
+      `openEchBrowser`。
+    - `main/screens/chapterReader.jsx`：章节内链走 `openEchBrowser`；
+      注入脚本含外链图片 wsrv.nl 失败兜底（仅失败时替换，AO3 自身域名不动）。
+    - `main/screens/more/BookmarksScreen.jsx`、`ReadLaterScreen.jsx`、
+      `UserWorkScreen.jsx`、`main/components/app/SideMenu.jsx`（donate）、
+      `main/onboard/Screens/Step4Screen.jsx`：AO3 外跳统一 `openEchBrowser`
+      （非保护域由组件内部回落 Linking，ko-fi 等不受影响）。
+    - `main/web/account/fetchAuthenticityToken.js`：kudo 取 token 用 https。
+    - `ReactNativeEchFactory`：按 `HttpUrl.host` + `EchHosts.isProtected`
+      判定（含子域），http/https 均改写到 127 回环，失败抛 IOException。
+    - `main/screens/advancedSearch.jsx`、`main/web/browse/autoComplete.js`：
+      自动补全经 `ao3Request`，禁止裸 fetch 直连 AO3。
 14. **`.github/workflows/android-build.yml`**：私有测试构建——Go 1.26.8 +
     gomobile bind 生成 `echproxy.aar` + 导出符号防回归检查 +
     `assembleRelease` + **只 upload-artifact**。禁止发布 Release、
