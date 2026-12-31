@@ -14,9 +14,10 @@ import login, { LoginError, validateCookie } from '../../web/account/login';
 import {
   deleteCredsPasswd,
   deleteCredsToken,
+  deletePseudOnly,
   getCredsPasswd,
-  getCredsToken,
   getUsername,
+  hasUserCredentials,
   setCredsPasswd,
   setCredsToken,
   setLastLogin,
@@ -30,7 +31,15 @@ import { AppContext } from '../../app';
 // 【我方 ECH 接入点】找回密码/邀请链接必须走应用内 ECH 浏览器，
 // 不能 Linking.openURL 交系统浏览器（明文 SNI 泄漏）。
 import { openEchBrowser } from '../../components/EchBrowser';
+// 【我方 ECH 接入点】登录后解析真实用户名（邮箱登录时输入框里是邮箱，
+// 存下来的应是 AO3 用户名），登出清身份缓存。
+import {
+  clearIdentityCache,
+  fetchAccountIdentity,
+} from '../../web/account/accountIdentity';
 
+// login() 失败返回 null 时的兜底占位（Cookie 已由 Go jar 持有，
+// 此 token 仅作本地“已登录”标记，登录态判据见 hasUserCredentials）。
 const SESSION_PLACEHOLDER = 'cookie-jar';
 
 const LoginScreen = ({ route }) => {
@@ -64,8 +73,11 @@ const LoginScreen = ({ route }) => {
   const checkLoginStatus = async () => {
     try {
       setValidating(true);
-      const storedToken = await getCredsToken();
-      setIsLoggedIn(!!storedToken);
+      // 【我方 ECH 接入点】登录态判据 = Cookie 里的 user_credentials；
+      // 不以本地 token 为准——token 丢失而 Cookie 还在时旧写法会误判
+      // 未登录并引导重复登录（AO3 回 already logged in）。
+      const ok = await hasUserCredentials();
+      setIsLoggedIn(ok);
     } catch (error) {
       console.error('Session check error:', error);
       setIsLoggedIn(false);
@@ -137,15 +149,22 @@ const LoginScreen = ({ route }) => {
 
     setIsLoading(true);
     try {
-      await login(username, password);
+      const sessionToken = await login(username, password);
 
-      await setCredsToken(SESSION_PLACEHOLDER);
+      clearIdentityCache();
+      await setCredsToken(sessionToken || SESSION_PLACEHOLDER);
 
       if (rememberPassword) {
         await setCredsPasswd(username, password);
       } else {
         await deleteCredsPasswd();
         await setUsernameOnly(username);
+      }
+
+      // 【我方 ECH 接入点】解析真实用户名/pseud（邮箱登录不存邮箱）。
+      const identity = await fetchAccountIdentity(true);
+      if (identity?.username) {
+        setUsername(identity.username);
       }
 
       await setLastLogin();
@@ -169,6 +188,8 @@ const LoginScreen = ({ route }) => {
     try {
       await deleteCredsToken();
       await deleteCredsPasswd();
+      await deletePseudOnly();
+      clearIdentityCache();
 
       setIsLoggedIn(false);
       setUsername('');
