@@ -36,6 +36,16 @@ import java.io.IOException
 class ReactNativeEchFactory : OkHttpClientFactory {
     override fun createNewNetworkModuleClient(): OkHttpClient =
         OkHttpClient.Builder()
+            // 超时对齐（2027-01-01 稳定性审计）：此前全用 OkHttp 默认
+            // （connect/read 各 10s、callTimeout=0）。移动宽带慢速大页面
+            // 读 10s 会误杀，且 call 无上限时单请求可挂到 Go 侧 60s。
+            // 改为 connect 15s（ECH 握手+DoH 拉取余量）、read 60s（慢页面
+            // 传输不误杀）、call 75s（略大于 Go proxyClient 60s，让 Go 先
+            // 返回明确错误而非 OkHttp 先取消报 context canceled）。
+            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+            .writeTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(75, java.util.concurrent.TimeUnit.SECONDS)
             .cookieJar(
                 object : CookieJarContainer {
                     override fun setCookieJar(cookieJar: CookieJar) {}

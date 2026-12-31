@@ -46,17 +46,17 @@ const (
 	// 超时通常 ~10s，20s 是二次重试的累积；串行试多个候选时 40s+ 才轮到
 	// 可用 IP（用户实测每次请求卡 40s+）。5s 足够 TCP 往返判定失败。
 	dialTimeout = 5 * time.Second
-		// DoH 查询超时独立控制：网络差时 20s 太慢，5s 失败后走缓存或种子 IP 兜底。
-		dohTimeout = 5 * time.Second
-		// dohQuery 总预算：串行试多个 DoH 端点时封顶 12s，单端点尝试封顶
-		// dohTimeout。旧逻辑总预算=单端点超时=5s，首个端点慢/挂即可吃光
-		// 预算，后续网关端点根本试不到（2026-12-31 第三批包真机 DoH 全灭）。
-		dohQueryBudget = 12 * time.Second
-		// ECH 公钥配置缓存 5 小时:公钥轮换频率远低于此,期间连接直接用缓存握手,
-		// 避免每次启动/换 host 都实时查 DoH。兜底配置(server retry_configs / 目标
-		// 自身 ech= / operator fallback)同样缓存,失败后降级普通 TLS。
-		publicECHCacheTTL = 5 * time.Hour
-	)
+	// DoH 查询超时独立控制：网络差时 20s 太慢，5s 失败后走缓存或种子 IP 兜底。
+	dohTimeout = 5 * time.Second
+	// dohQuery 总预算：串行试多个 DoH 端点时封顶 12s，单端点尝试封顶
+	// dohTimeout。旧逻辑总预算=单端点超时=5s，首个端点慢/挂即可吃光
+	// 预算，后续网关端点根本试不到（2026-12-31 第三批包真机 DoH 全灭）。
+	dohQueryBudget = 12 * time.Second
+	// ECH 公钥配置缓存 5 小时:公钥轮换频率远低于此,期间连接直接用缓存握手,
+	// 避免每次启动/换 host 都实时查 DoH。兜底配置(server retry_configs / 目标
+	// 自身 ech= / operator fallback)同样缓存,失败后降级普通 TLS。
+	publicECHCacheTTL = 5 * time.Hour
+)
 
 var (
 	mu          sync.Mutex
@@ -235,11 +235,32 @@ func JarInfo() string {
 // hostConf caches what we learned about a secondary upstream: its DoH-resolved
 // addresses and its ECH config (absent for servers that don't offer ECH).
 type hostConf struct {
+	// echMu 保护 ech 的并发读写：hostDialContext 的 tryRound 会在多条
+	// 并发首连上同时更新 hc.ech（retry_configs/refresh），此前无锁读写
+	// 存在竞态窗口（2027-01-01 稳定性审计）。
+	echMu     sync.RWMutex
 	ips       []string
 	ech       []byte
 	as13335   bool
 	transport http.RoundTripper
 }
+
+func (hc *hostConf) getECH() []byte {
+	hc.echMu.RLock()
+	defer hc.echMu.RUnlock()
+	return append([]byte(nil), hc.ech...)
+}
+
+func (hc *hostConf) setECH(b []byte) {
+	hc.echMu.Lock()
+	hc.ech = append([]byte(nil), b...)
+	hc.echMu.Unlock()
+}
+
+// echRefreshMu 是 ECH 配置拉取的单航班锁：并发首连同时触发
+// refreshECHConfig 时只让第一个真正去拉，其余等待后复用结果，
+// 避免并发多次 DoH 拉取与缓存并发写互相覆盖（2027-01-01 审计）。
+var echRefreshMu sync.Mutex
 
 func setStatus(format string, a ...any) {
 	s := fmt.Sprintf(format, a...)
@@ -633,6 +654,23 @@ func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := h.client.Do(req)
 	if err != nil {
+		// 分类日志（2027-01-01 稳定性审计）：偶发打不开时导出需能直接区分
+		// 失败阶段。按错误文本归类：超时/取消/重置/ECH握手/上游5xx透传。
+		stage := "transport"
+		em := err.Error()
+		switch {
+		case strings.Contains(em, "context deadline exceeded") || strings.Contains(em, "Timeout") || strings.Contains(em, "timeout"):
+			stage = "timeout"
+		case strings.Contains(em, "context canceled"):
+			stage = "canceled"
+		case strings.Contains(em, "ECH") || strings.Contains(em, "ech"):
+			stage = "ech_handshake"
+		case strings.Contains(em, "connection reset") || strings.Contains(em, "broken pipe") || strings.Contains(em, "EOF"):
+			stage = "conn_reset"
+		case strings.Contains(em, "dial") || strings.Contains(em, "connect"):
+			stage = "dial"
+		}
+		noteLog("req.fail stage=%s method=%s path=%s dur=%v err=%v", stage, r.Method, r.URL.Path, time.Since(reqStart), err)
 		setStatus("upstream error %s %s: %v", r.Method, r.URL.Path, err)
 		http.Error(w, "echproxy: upstream error: "+err.Error(), http.StatusBadGateway)
 		return
@@ -641,6 +679,11 @@ func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 处理耗时诊断（2026-08-15）：移动宽带吞吐极低(实测 13.8KB/s)，
 	// 大页面下载慢 → 打每请求总耗时到状态栏，日志定位是握手慢还是传输慢。
 	setStatus("req %s %s → %d in %v", r.Method, r.URL.Path, resp.StatusCode, time.Since(reqStart))
+	// 上游 5xx（525/502/503 等边缘错误）单独分类：这类错误经 ECH 透传到达
+	// 时说明握手已成功、是边缘/源站侧问题，与本地链路失败区分开看。
+	if resp.StatusCode >= 500 {
+		noteLog("req.upstream5xx status=%d method=%s path=%s dur=%v", resp.StatusCode, r.Method, r.URL.Path, time.Since(reqStart))
+	}
 	// 403 诊断：CF challenge / 风控 / 其他？把响应体前 500 字节打进状态，
 	// 下次再 403 直接从日志看出是哪类拦截（challenge-platform=CF 验证页）。
 	if resp.StatusCode == 403 {
@@ -814,10 +857,12 @@ func transportFor(host string) (http.RoundTripper, error) {
 	//   3. 目标自身 HTTPS 记录的 ech=
 	//   4. operator 下发的 fallback
 	// 拿到后立即落盘,后续连接直接读缓存握手。
+	var _ech []byte
 	if hc.as13335 {
-		hc.ech, _ = loadECHConfigWithFallbacks(host, doh)
-		if len(hc.ech) > 0 {
-			setConfigInfo("%d bytes for %s", len(hc.ech), host)
+		_ech, _ = loadECHConfigWithFallbacks(host, doh)
+		hc.setECH(_ech)
+		if len(_ech) > 0 {
+			setConfigInfo("%d bytes for %s", len(_ech), host)
 		} else {
 			setConfigInfo("no ECHConfigList for AS13335 host %s", host)
 		}
@@ -829,7 +874,7 @@ func transportFor(host string) (http.RoundTripper, error) {
 	hostsMu.Lock()
 	hostConfs[host] = hc
 	hostsMu.Unlock()
-	noteLog("host %s ready (%d addr(s), ech=%v)", host, len(hc.ips), len(hc.ech) > 0)
+	noteLog("host %s ready (%d addr(s), ech=%v)", host, len(hc.ips), len(_ech) > 0)
 	return hc.transport, nil
 }
 
@@ -896,6 +941,8 @@ func newHostTransport(host string, hc *hostConf, insecure bool) *hostTransport {
 		},
 		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
 		MaxIdleConns:          10,
+		MaxIdleConnsPerHost:   4,
+		MaxConnsPerHost:       8,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   dialTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -903,6 +950,8 @@ func newHostTransport(host string, hc *hostConf, insecure bool) *hostTransport {
 	// HTTP/2 路径：拨号后校验协商结果，非 h2 立即关连接并报错，
 	// 由 RoundTrip 回退到 h1 路径重发（此时请求尚未写出，body 未消费）。
 	ht.h2 = &http2.Transport{
+		// x/net/http2.Transport 无连接上限字段（默认不限），
+		// 靠多路复用单连接承载并发，连接数本身不是瓶颈。
 		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
 			c, err := dialTLS(ctx, network, addr)
 			if err != nil {
@@ -1113,12 +1162,12 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 			}
 		}
 		// AS13335：ECH 主路径。当前配置为空（未拉到）时受保护域先强制刷新一次。
-		echList := append([]byte(nil), hc.ech...)
+		echList := hc.getECH()
 		if len(echList) == 0 && protected {
 			noteLog("protected host %s has no ECH config; forcing refresh before handshake", host)
 			if b, src := refreshECHConfig(host); len(b) > 0 {
 				echList = b
-				hc.ech = append([]byte(nil), b...)
+				hc.setECH(b)
 				setConfigInfo("%d bytes for %s, source: %s", len(b), host, src)
 			}
 		}
@@ -1133,7 +1182,7 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 				conn, herr, rej := echAttempt(cand, list)
 				if herr == nil {
 					if len(list) > 0 {
-						hc.ech = append([]byte(nil), list...)
+						hc.setECH(list)
 					}
 					setShakeInfo("ok via %s ECHAccepted=true dial=%s", orNone(configInfo), cand)
 					return conn, nil
@@ -1146,10 +1195,10 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 					cp := cachePath
 					cachePathMu.RUnlock()
 					storePublicECHCache(cp, host, rej.RetryConfigList)
-					hc.ech = append([]byte(nil), rej.RetryConfigList...)
+					hc.setECH(rej.RetryConfigList)
 					setConfigInfo("%d bytes for %s, source: server retry_configs (cached)", len(rej.RetryConfigList), host)
 					if conn2, herr2, _ := echAttempt(cand, rej.RetryConfigList); herr2 == nil {
-						hc.ech = append([]byte(nil), rej.RetryConfigList...)
+						hc.setECH(rej.RetryConfigList)
 						setShakeInfo("ok via %s ECHAccepted=true source=server retry_configs dial=%s", cand, cand)
 						return conn2, nil
 					} else {
@@ -1169,7 +1218,7 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 			noteLog("protected host %s ECH round failed: %v; refreshing ECH config", host, herr)
 			fresh, src := refreshECHConfig(host)
 			if len(fresh) > 0 {
-				hc.ech = append([]byte(nil), fresh...)
+				hc.setECH(fresh)
 				setConfigInfo("%d bytes for %s, source: %s", len(fresh), host, src)
 				if conn2, herr2 := tryRound(fresh); herr2 == nil {
 					return conn2, nil
@@ -1869,7 +1918,14 @@ func isProtectedHost(host string) bool {
 // 目标自身 ech= → operator fallback → 内置快照），并落盘更新缓存。
 // ECH 握手失败（证书校验失败/未接受/被拒无 retry）后调用，返回新配置。
 // 注意：内置快照本身也可能已被轮换失效，刷新后仍须以握手结果为准。
+// 单航班：并发调用时只执行一次拉取，其余等待复用同一次结果。
 func refreshECHConfig(host string) ([]byte, string) {
+	echRefreshMu.Lock()
+	defer echRefreshMu.Unlock()
+	return refreshECHConfigLocked(host)
+}
+
+func refreshECHConfigLocked(host string) ([]byte, string) {
 	hostsMu.Lock()
 	doh := activeDoH
 	hostsMu.Unlock()

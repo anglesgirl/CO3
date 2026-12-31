@@ -43,29 +43,70 @@ export async function ao3Request(url, options = {}) {
     url: String(url).slice(0, 100),
     channel: 'unified-ech',
   });
-  try {
-    const response = await nativeKy(url, {
-      ...options,
-      method,
-      // 禁止 ky 自己重试：一次业务请求只发一次，失败由统一传输层明确处理。
-      retry: 0,
-    });
-    diagEvent('ao3_transport_ok', {
-      method,
-      url: String(url).slice(0, 100),
-      status: String(response.status),
-      channel: 'unified-ech',
-    });
-    return response;
-  } catch (error) {
-    diagEvent('ao3_transport_fail', {
-      method,
-      url: String(url).slice(0, 100),
-      error: String(error?.message || error).slice(0, 160),
-      channel: 'unified-ech',
-    });
-    throw error;
+  // 2027-01-01 稳定性：此前 retry:0 且统一层无重试，偶发抖动（超时/502/
+  // 连接重置）直接失败表现为“偶然打不开”。改为仅 GET 做有限退避重试
+  // （最多2次重试，间隔 600ms/1500ms），POST 不自动重试防重复提交；
+  // HTTP 4xx（含 CF 挑战 403）不重试——那不是网络抖动，重试只会加重风控。
+  const isGet = method === 'GET' || method === 'HEAD';
+  const maxAttempts = isGet ? 3 : 1;
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const response = await nativeKy(url, {
+        ...options,
+        method,
+        retry: 0,
+      });
+      if (response.status >= 500 && attempt < maxAttempts) {
+        diagEvent('ao3_transport_retry', {
+          method,
+          url: String(url).slice(0, 100),
+          status: String(response.status),
+          attempt: String(attempt),
+          channel: 'unified-ech',
+        });
+        await sleep(attempt === 1 ? 600 : 1500);
+        continue;
+      }
+      diagEvent('ao3_transport_ok', {
+        method,
+        url: String(url).slice(0, 100),
+        status: String(response.status),
+        attempt: String(attempt),
+        channel: 'unified-ech',
+      });
+      return response;
+    } catch (error) {
+      lastError = error;
+      const msg = String(error?.message || error);
+      const retryable =
+        /timeout|timed out|502|503|525|network|reset|econn|fetch failed|request failed/i.test(msg);
+      if (attempt < maxAttempts && retryable) {
+        diagEvent('ao3_transport_retry', {
+          method,
+          url: String(url).slice(0, 100),
+          error: msg.slice(0, 160),
+          attempt: String(attempt),
+          channel: 'unified-ech',
+        });
+        await sleep(attempt === 1 ? 600 : 1500);
+        continue;
+      }
+      diagEvent('ao3_transport_fail', {
+        method,
+        url: String(url).slice(0, 100),
+        error: msg.slice(0, 160),
+        attempt: String(attempt),
+        channel: 'unified-ech',
+      });
+      throw error;
+    }
   }
+  throw lastError;
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 export async function ao3Text(url, options = {}) {

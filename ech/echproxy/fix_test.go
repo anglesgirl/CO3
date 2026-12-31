@@ -68,3 +68,21 @@ func contains(s, sub string) bool {
 		return false
 	})()
 }
+
+func TestHostConfECHConcurrentAccess(t *testing.T) {
+	hc := &hostConf{}
+	hc.setECH([]byte{1, 2, 3})
+	if got := hc.getECH(); len(got) != 3 || got[0] != 1 {
+		t.Fatalf("getECH after setECH = %v", got)
+	}
+	hc.setECH([]byte{9})
+	if got := hc.getECH(); len(got) != 1 || got[0] != 9 {
+		t.Fatalf("getECH after overwrite = %v", got)
+	}
+	// 返回的是拷贝，外部改动不应污染内部
+	g := hc.getECH()
+	g[0] = 42
+	if hc.getECH()[0] != 9 {
+		t.Fatal("getECH must return a copy")
+	}
+}

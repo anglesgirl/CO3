@@ -208,6 +208,16 @@
   （拷贝不清），`EchProxyCore` 启动成功与 echKy 预热结果写
   `Diagnostics.trace` 落盘（`boot.proxy_started`/`boot.warmup_*`），
   保证导出含本次会话 config/dns/handshake 链。
+- **稳定性加固（2027-01-01）**：连接池 h1 设 MaxIdleConnsPerHost=4/
+  MaxConnsPerHost=8、IdleConnTimeout=90s（http2.Transport 无上限字段，
+  靠多路复用）；`hostConf.ech` 加 RWMutex（getECH/setECH），
+  `refreshECHConfig` 单航班（echRefreshMu）防并发重复拉取；
+  ServeHTTP 失败按 stage=timeout/canceled/ech_handshake/conn_reset/
+  dial/transport 分类记 `req.fail`，上游 5xx 记 `req.upstream5xx`，
+  导出可直接区分阶段；`ao3Transport` 仅 GET 对超时/502/503/525/
+  重置类做 2 次退避重试（600ms/1500ms），POST 不重试、4xx 不重试；
+  RN OkHttp 工厂超时对齐 connect 15s/read 60s/call 75s（略大于 Go 60s）。
+
 
 ## 五、浏览器指纹（TLS + HTTP 头）
 
