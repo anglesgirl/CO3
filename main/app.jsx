@@ -63,6 +63,9 @@ import WebviewFetcher from './web/WebviewFetcher';
 // 【我方 ECH 接入点】应用内 ECH 浏览器宿主（AO3 域名唯一打开方式，
 // fail-closed 不落系统浏览器）。同步上游时保留 import + 挂载两处即可。
 import { EchBrowserHost } from './components/EchBrowser';
+// 【我方 ECH 接入点】启动即上报一次：不等页面请求（否则首次请求之前
+// 完全没有日志，出问题只能靠猜）。remoteLog 模块加载时自装崩溃上报。
+import { rlog, remoteLogStats, logEnvOnce } from './utils/remoteLog';
 import MainOnboardScreen from './onboard/MainOnboardScreen';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import './storage/LanguageManager';
@@ -482,6 +485,20 @@ const BottomNavigation = ({
 };
 
 const App = () => {
+  // 【我方 ECH 接入点】启动埋点（旧版同款）：ECH 这类问题只有启动瞬间的
+  // 现场最值钱，保证“装上、打开，日志自己就来了”。
+  useEffect(() => {
+    logEnvOnce('app_start_env');
+    rlog('app_start', {
+      platform: Platform.OS,
+      osVersion: String(Platform.Version ?? ''),
+    });
+    const t = setTimeout(() => {
+      const s = remoteLogStats();
+      rlog('app_start_stats', { queued: s.queued, sent: s.sent, dropped: s.dropped });
+    }, 6000);
+    return () => clearTimeout(t);
+  }, []);
   const {
     currentTheme,
     searchTerm,
