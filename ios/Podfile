@@ -14,8 +14,38 @@ if linkage != nil
   use_frameworks! :linkage => linkage.to_sym
 end
 
+# 【我方 ECH 接入点】RNFirebase 默认用 SPM 拉 Firebase，而 SPM 产物是
+# automatic library（非 dynamic），与静态链接的 Pods 冲突 —— pod install
+# 会直接报「[react-native-firebase] SPM + static linkage is not supported」。
+# 按它给的第二种修法关掉 SPM（改由 CocoaPods 拉 firebase-ios-sdk），
+# 保留原有静态链接。必须在任何 target 块之前设置。
+$RNFirebaseDisableSPM = true
+
 target 'CO3' do
   config = use_native_modules!
+
+  # 【我方 ECH 接入点】静态链接 + Firebase（Swift pod）的经典冲突，pod install
+  # 会报：「The Swift pod `FirebaseCoreInternal` depends upon
+  # `GoogleUtilities`, which does not define modules」。按提示只给这个依赖
+  # 打开 modular_headers（生成 module map），链接方式保持静态不变。
+  pod 'GoogleUtilities', :modular_headers => true
+
+  # 【我方 ECH 接入点】本地桥接 pod：把 gomobile 产出的 ECH 代理
+  # （Echproxy.xcframework）暴露给 JS。该 framework 由 CI（ios-build.yml）
+  # 在 `pod install` **之前**生成 —— 本地直接 `pod install` 而没有先跑
+  # gomobile bind 的话，这里会找不到 xcframework。
+  # iOS 侧的 ECH 实现与 Android 不同源：Android 用 Conscrypt(OkHttp)，
+  # iOS 用这套 Go 代理（跨平台复用同一份 Go 代码，见 ech/ 目录）。
+  pod 'EchProxyBridge', :path => './EchProxyBridge'
+
+  # 【我方 ECH 接入点】本地桥接 pod：端侧翻译（llama.cpp + HY-MT1.5-1.8B
+  # 标准量化 GGUF）。依赖 CI 在 `pod install` **之前**生成的
+  # llama.xcframework —— 本地直接 pod install 而没有先跑构建脚本的话，
+  # 这里会找不到 xcframework。
+  # iOS 的模型与 Android 不同源：Android 用官方私有量化（2bit/1.25bit），
+  # iOS 用标准 Q4_K_M（llama.cpp 主线不认识私有量化类型）。
+  # 详见 ios/HymtBridge/HymtLlama.mm。
+  pod 'HymtBridge', :path => './HymtBridge'
 
   use_react_native!(
     :path => config[:reactNativePath],
