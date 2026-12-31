@@ -1299,11 +1299,20 @@ func dohDialContext() func(ctx context.Context, network, addr string) (net.Conn,
 
 // dohQuery performs a DoH JSON query and returns the answer records.
 func dohQuery(endpoint, name, qtype string) (*dohResp, error) {
+	// 整体预算：所有端点顺序尝试总超时封顶，避免启动拉取 ECH 配置时
+	// 被不可达端点串行拖死（单端点 Client.Timeout=dohTimeout）。
+	deadline := time.Now().Add(dohTimeout)
 	var lastErr error
 	for _, base := range strings.Split(endpoint, ",") {
 		base = strings.TrimSpace(base)
 		if base == "" {
 			continue
+		}
+		if time.Now().After(deadline) {
+			if lastErr == nil {
+				lastErr = errors.New("DoH query budget exceeded")
+			}
+			break
 		}
 		q := base
 		if strings.Contains(q, "?") {
@@ -1327,7 +1336,11 @@ func dohQuery(endpoint, name, qtype string) (*dohResp, error) {
 		if dc := dohDialContext(); dc != nil {
 			transport.DialContext = dc
 		}
-		resp, err := (&http.Client{Timeout: dohTimeout, Transport: transport}).Do(req)
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			break
+		}
+		resp, err := (&http.Client{Timeout: remain, Transport: transport}).Do(req)
 		if err != nil {
 			lastErr = err
 			continue
@@ -1620,26 +1633,38 @@ func loadECHConfigWithFallbacks(host, doh string) ([]byte, string) {
 	cp := cachePath
 	cachePathMu.RUnlock()
 
-	// 1. Cache first:握手用缓存配置,不发 DoH。
-	if cp != "" {
-		if b, ok := loadPublicECHCache(cp, host); ok && len(b) > 0 {
-			return b, "cache"
-		}
-	}
+	// 2026-12-31 用户要求：每次打开 App / 每次启动 Go 代理都优先实时
+	// 拉取最新 ECHConfigList（公钥会轮换，内置快照/落盘缓存只作兜底，
+	// 不能当长期配置）。顺序：
+	//   1. 实时拉取 cloudflare-ech.com（多 DoH 端点，单次查询总超时
+	//      dohTimeout=5s 封顶，失败不无限阻塞首次打开）
+	//   2. 实时拉取目标自身 HTTPS ech=
+	//   3. 落盘缓存（5h TTL）
+	//   4. operator fallback
+	//   5. 内置快照
+	// 拉取成功立即落盘更新缓存并用于本次握手；server retry_configs
+	// 在握手被拒时仍会兜底并回写缓存（见 hostDialContext）。
 
-	// 2. Cloudflare 官方 ECH 公钥(适用所有 CF 站点)。
+	// 1. 实时拉取 Cloudflare 官方 ECH 公钥(适用所有 CF 站点)。
 	if doh != "" {
 		if b, err := fetchECHViaDoH(cloudflareECHHost, doh); err == nil && len(b) > 0 {
 			storePublicECHCache(cp, host, b)
-			return b, "cloudflare-ech.com"
+			return b, "cloudflare-ech.com (live fetch at startup)"
 		}
 	}
 
-	// 3. 目标自身 HTTPS 记录的 ech=。
+	// 2. 实时拉取目标自身 HTTPS 记录的 ech=。
 	if doh != "" {
 		if b, err := fetchECHViaDoH(host, doh); err == nil && len(b) > 0 {
 			storePublicECHCache(cp, host, b)
-			return b, "target HTTPS ech="
+			return b, "target HTTPS ech= (live fetch at startup)"
+		}
+	}
+
+	// 3. 落盘缓存兜底（实时拉取全部失败时才用）。
+	if cp != "" {
+		if b, ok := loadPublicECHCache(cp, host); ok && len(b) > 0 {
+			return b, "disk cache (live fetch failed)"
 		}
 	}
 
@@ -1654,8 +1679,9 @@ func loadECHConfigWithFallbacks(host, doh string) ([]byte, string) {
 
 	// 5. 内置 Cloudflare 公共公钥(最后兜底)。
 	// 部分区域封禁 cloudflare-ech.com 的 IP / 干扰 DoH,导致上面 1-4 全失败。
-	// 内置快照保证 AS13335 主机仍能发起 ECH 握手;公钥轮换由服务器
-	// retry_configs 兜底(握手被拒时自动更新),无需网络拉取也能自愈。
+	// 内置快照保证 AS13335 主机仍能发起 ECH 握手;但公钥会轮换,
+	// 内置值过期后须靠实时拉取/retry_configs 自愈(握手被拒时自动更新),
+	// 绝不能只靠更新内置快照长期维持。
 	if b, err := base64.StdEncoding.DecodeString(builtinCFECHConfigB64); err == nil && len(b) > 0 {
 		storePublicECHCache(cp, host, b)
 		return b, "built-in cloudflare public key"

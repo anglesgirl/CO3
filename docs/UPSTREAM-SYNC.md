@@ -130,6 +130,15 @@
   `AEX+DQBBBwAgACCjEKzlDEJNn3CKVoEc7NJt0HJP+pGvenoJZv4RGC2aIgAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA=`
   （2026-12-31 经 cloudflare-dns.com / one.one.one.one / dns.google /
   pieqllv9i7 网关四端点核对；旧快照已轮换失效，过期以真机握手为准）。
+- **启动时实时拉取最新 ECH 配置（2026-12-31 用户要求）**：每次打开
+  App / Go 代理启动、首次为某 host 建 transport 时，
+  `loadECHConfigWithFallbacks` 优先实时拉取：① cloudflare-ech.com
+  HTTPS `ech=`（多 DoH 端点顺序试，单次查询总预算 `dohTimeout=5s`
+  封顶，失败不无限阻塞首次打开）→ ② 目标自身 HTTPS `ech=` →
+  ③ 落盘缓存（5h TTL）→ ④ operator fallback → ⑤ 内置快照。
+  拉取成功立即落盘更新缓存并用于本次握手；握手被拒时 server
+  `retry_configs` 仍兜底并回写缓存。内置快照只作最后兜底，
+  公钥轮换后靠实时拉取/retry 自愈，不要指望长期靠更新快照维持。
 
 ## 五、浏览器指纹（TLS + HTTP 头）
 
