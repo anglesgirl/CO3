@@ -38,9 +38,9 @@ android {
         applicationId "com.anglesgirl.co3"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 31
-        // ECH 测试包标识：上游版本 + ech-test 后缀，与上游 RC2 正式包区分。
-        versionName "V0.1.0-RC2-ech-test"
+        versionCode 32
+        // 正式版标识（v1.2.0）：与 v1.1.0 惯例一致，完整版本以 Release 标签为准。
+        versionName "1.2.0-ech"
         ndk {
             // Go aar 以 .so 形式进包，需把 abiFilters 与 splits 对齐由 CI 决定；
             // 此处不强制（gomobile 默认含全部 ABI）。
