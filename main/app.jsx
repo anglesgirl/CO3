@@ -663,9 +663,8 @@ const App = () => {
     checkInitialNotification();
 
     return () => {
-      if (database) {
-        database.close();
-      }
+      // 数据库由进程内共享：作品页和后台更新仍可能引用这里创建的 DAO。
+      // Home 卸载时不能关闭它，进程退出时由系统释放原生连接。
       unsubscribeForeground();
     };
   }, []);

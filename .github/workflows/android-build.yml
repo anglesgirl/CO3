@@ -37,6 +37,13 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
+      - name: Test database connection lifecycle
+        run: node --test __tests__/database-lifecycle.node.cjs
+
+      - name: Test ECH proxy Go package
+        working-directory: ech
+        run: go test ./echproxy/
+
       - name: Install NPM dependencies
         # 上游 RC2 的 package-lock.json 与 package.json 不同步
         # （缺 react-native-worklets/typescript 条目），单独 npm ci 会失败，

@@ -3,10 +3,36 @@ package echproxy
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net"
 	"testing"
 	"time"
 )
+
+func TestECHTimeoutClassification(t *testing.T) {
+	if !isTimeoutError(context.DeadlineExceeded) {
+		t.Fatal("context deadline must trigger immediate ECH refresh")
+	}
+	if !isTimeoutError(&net.DNSError{IsTimeout: true}) {
+		t.Fatal("net timeout must trigger immediate ECH refresh")
+	}
+	if !isTimeoutError(errors.New("tls handshake timeout")) {
+		t.Fatal("handshake timeout text must trigger immediate ECH refresh")
+	}
+	if isTimeoutError(errors.New("ECH rejected by server")) {
+		t.Fatal("ordinary ECH rejection is not a timeout")
+	}
+}
+
+func TestPublicECHCacheRoundTrip(t *testing.T) {
+	path := t.TempDir() + "/ech.json"
+	want := []byte{1, 2, 3, 4}
+	storePublicECHCache(path, "archiveofourown.org", want)
+	got, ok := loadPublicECHCache(path, "archiveofourown.org")
+	if !ok || string(got) != string(want) {
+		t.Fatalf("cache round trip got %v, ok=%v; want %v", got, ok, want)
+	}
+}
 
 func TestIsProtectedHost(t *testing.T) {
 	hostsMu.Lock()
@@ -112,5 +138,40 @@ func TestHostConfECHConcurrentAccess(t *testing.T) {
 	g[0] = 42
 	if hc.getECH()[0] != 9 {
 		t.Fatal("getECH must return a copy")
+	}
+}
+
+func TestECHCachePersistenceUsesSourceNotBytes(t *testing.T) {
+	if !shouldPersistECHSource("cloudflare-ech.com (live fetch at startup)") {
+		t.Fatal("live fetch must be persisted")
+	}
+	if !shouldPersistECHSource("server retry_configs") {
+		t.Fatal("server retry_configs must be persisted")
+	}
+	for _, source := range []string{
+		"operator fallback",
+		"operator fallback (forced refresh)",
+		"built-in cloudflare public key",
+		"disk cache (live fetch failed)",
+	} {
+		if shouldPersistECHSource(source) {
+			t.Fatalf("source %q must not be persisted", source)
+		}
+	}
+}
+
+func TestRefreshECHConfigContextCanceledWhileWaiting(t *testing.T) {
+	// Occupy the single-flight slot so this call tests cancellable lock waiting,
+	// without performing any network operation.
+	echRefreshMu <- struct{}{}
+	defer func() { <-echRefreshMu }()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got, source := refreshECHConfigContext(ctx, "archiveofourown.org")
+	if got != nil {
+		t.Fatalf("canceled refresh returned config: %v", got)
+	}
+	if !contains(source, "refresh canceled") {
+		t.Fatalf("canceled refresh source = %q", source)
 	}
 }
