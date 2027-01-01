@@ -136,18 +136,29 @@ export function looksBrokenZh(zh, src) {
   //    真机截图（be60957，越南语作品）：译文段是「中文片段插进越南语单词中间」+
   //    越语声调字符被切成 †/◆ 的乱码，同一句中越混排。旧规则 ② 只在「译文零中文」
   //    时才数词数 —— 混排译文含少量中文（截图第2段 11 个汉字 / 92 个拉丁词）就整段放行。
-  //    这里改按「拉丁词残留量」判：正常中文译文合法保留的外来词（USB/VIP/iPhone/
-  //    人名 Nam/Huy）只有个位数；原文残留是几十个词。阈值取词数>=8 或 词数/汉字>0.35，
-  //    并辅以越语声调字母计数（中文译文几乎不会合法出现带声调的拉丁字母）。
+  //    这里按「拉丁词残留量」判：正常中文译文合法保留的外来词（USB/VIP/iPhone/
+  //    人名 Nam/Huy）只有个位数；原文残留是几十个词。
+  //
+  //    【短段放宽，64caec2 真机反馈修正】上一版用无门槛的比例/声调绝对阈值
+  //    （词数/汉字>0.35、声调>=3），对短段必然误杀：短译文汉字本就只有几个，
+  //    保留 1-2 个人名/外来词比例就超标；拟声段（如 "Rèèèè - ù ù ù!"）译文保留
+  //    原词时声调字母天然 >=3。结果短段重试仍坏 → 留空只显示原文（"短的被无视"）。
+  //    改为看绝对残留量并加长度门槛：比例规则只在汉字>=10 时判；声调规则要求
+  //    声调>=6 且（汉字>=8 或 拉丁词>=6）；原样回吐（echo）单独判坏兜底短段。
+  //    长段混排残留几十词/几十个声调字母，三条仍全中，拦截不回退。
   const srcStr = String(src || '');
   const srcHasCjk = CJK.test(srcStr);
   if (!srcHasCjk) {
     const latinWords = t.match(/[A-Za-zÀ-ỹ]+/g) || [];
     const cjkCount = (t.match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g) || []).length;
     const toneHits = (t.match(/[àáâãèéêìíòóôõùúýăđĩũơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/gi) || []).length;
+    // 原样回吐：译文与原文仅空白/大小写差异且无新增中文 → 模型没翻（短段 echo 在此拦截，
+    // 不靠比例/声调误杀带部分保留的正常短译文）
+    const norm = s => s.toLowerCase().replace(/\s+/g, ' ').trim();
+    if (norm(t) && norm(t) === norm(srcStr)) return true;
     if (latinWords.length >= 8) return true;
-    if (cjkCount > 0 && latinWords.length >= 4 && latinWords.length / cjkCount > 0.35) return true;
-    if (toneHits >= 3) return true;
+    if (cjkCount >= 10 && latinWords.length >= 4 && latinWords.length / cjkCount > 0.35) return true;
+    if (toneHits >= 6 && (cjkCount >= 8 || latinWords.length >= 6)) return true;
     // †◆■ 等几何/标记符号：正常中文叙事不用，截图损坏译文里成对出现（m††Ư、s††◆ờng）
     if (/[†◆■□▲►◄▼●○◇★☆※]/.test(t)) return true;
   }
@@ -162,10 +173,12 @@ export function looksBrokenZh(zh, src) {
   // ④ 连续重复片段：同一 4~20 字片段重复 3 次以上（模型退化时的典型症状）
   if (/(.{4,20}?)\1{2,}/.test(t)) return true;
 
-  // ⑤ 截断：原文以句末标点收尾，译文却没有，且译文明显偏短
+  // ⑤ 截断：原文以句末标点收尾，译文却没有，且译文明显偏短。
+  //    仅当原文较长（>40 字）时才判：短原文的合法短译文（"他站起来"）常无句末标点，
+  //    无门槛会把短段误杀（64caec2 真机反馈）。
   const srcEnds = /[.!?"'”’)\]]\s*$/.test(String(src || '').trim());
   const zhEnds = /[。！？…”’"')）】》\]]\s*$/.test(t);
-  if (srcEnds && !zhEnds && t.length < 10) return true;
+  if (srcEnds && !zhEnds && t.length < 10 && String(src || '').trim().length > 40) return true;
 
   return false;
 }
