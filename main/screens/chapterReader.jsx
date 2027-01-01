@@ -644,7 +644,10 @@ const ChapterReader = ({
               // translateStream 的 resolve 值即该块译文；把它累积下来，
               // 下一块的流式输出就会接在这段已经写好的文字后面。
               // 整段不再切块，maxTokens 必须按长度给足，否则长段会被截断（hit_limit）
-              const maxTok = Math.max(512, Math.min(2048, Math.round(String(chunk).length * 1.2)));
+              // 【7efb671 真机截断反馈】旧公式 len*1.2 对240字越语段只给512 tokens
+              // （下限），越语声调字 token 碎片多易撞顶早停（半截在"有个醉"）。改为
+              // 按字符数*3给（对齐 deviceTranslate 单段重试口径），上限4096防超长段失控。
+              const maxTok = Math.max(512, Math.min(4096, Math.round(String(chunk).length * 3)));
               let part = await streamWithTimeout(
                 Hymt.translateStream(chunk, domIdx, maxTok),
               );
@@ -661,7 +664,24 @@ const ChapterReader = ({
                 part = String(
                   (await streamWithTimeout(Hymt.translate(chunk, maxTok))) || '',
                 );
-                if (looksBrokenZh(part, chunk)) throw new Error('broken translation');
+                // 截断补救：重试仍被判坏时再用流式整段重译一次（模型采样随机，重跑常补全；
+                // 上限仍4096）。仍坏才抛错留空——半截译文绝不当最终译文上屏。
+                // 注意：上面流式事件已把半截写进DOM，抛错后 removeTransJs 会清掉节点。
+                if (looksBrokenZh(part, chunk)) {
+                  diagEvent('hymt_quality', {
+                    attempt: -3,
+                    in_len: chunk.length,
+                    out_len: String(part || '').length,
+                    out_tail: String(part || '').slice(-30),
+                  });
+                  const retry2 = String(
+                    (await streamWithTimeout(
+                      Hymt.translateStream(chunk, domIdx, maxTok),
+                    )) || '',
+                  );
+                  if (looksBrokenZh(retry2, chunk)) throw new Error('broken translation');
+                  part = retry2;
+                }
               }
               segmentPrefixRef.current[domIdx] =
                 String(segmentPrefixRef.current[domIdx] || '') + String(part || '');

@@ -173,12 +173,20 @@ export function looksBrokenZh(zh, src) {
   // ④ 连续重复片段：同一 4~20 字片段重复 3 次以上（模型退化时的典型症状）
   if (/(.{4,20}?)\1{2,}/.test(t)) return true;
 
-  // ⑤ 截断：原文以句末标点收尾，译文却没有，且译文明显偏短。
+  // ⑤ 截断：原文以句末标点收尾，译文却没有句末标点且明显偏短。
   //    仅当原文较长（>40 字）时才判：短原文的合法短译文（"他站起来"）常无句末标点，
   //    无门槛会把短段误杀（64caec2 真机反馈）。
+  //    【7efb671 真机反馈补强】旧版还要求译文 <10 字，截图半截译文（59字/原文240字，
+  //    停在"有个醉"无标点）远超10字而整段放行、半截上屏。新增长度比例：原文>=80字
+  //    且译文长度 < 原文*0.28 且无句末标点 → 判截断。越/英→中完整译文比例约0.3-0.5，
+  //    半截约0.25落入区间；短段（原文<80）不用比例判，短段保护不变。
+  //    代价：完整但无句末标点且比例<0.28的长译文会被判坏留空（fail-closed，只显示原文），
+  //    优于半截上屏；调用层会先重试补译。
   const srcEnds = /[.!?"'”’)\]]\s*$/.test(String(src || '').trim());
   const zhEnds = /[。！？…”’"')）】》\]]\s*$/.test(t);
-  if (srcEnds && !zhEnds && t.length < 10 && String(src || '').trim().length > 40) return true;
+  const srcTrimLen = String(src || '').trim().length;
+  if (srcEnds && !zhEnds && srcTrimLen > 40 && t.length < 10) return true;
+  if (srcEnds && !zhEnds && srcTrimLen >= 80 && t.length < srcTrimLen * 0.28) return true;
 
   return false;
 }
