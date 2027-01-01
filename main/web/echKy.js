@@ -285,7 +285,7 @@ export function initEch() {
       await getEchBase();
       const t0 = Date.now();
       try {
-        await echKy.get('https://archiveofourown.org/', { timeout: 20000 }).text();
+        await echKy.get('https://archiveofourown.org/', { timeout: 15000, retry: 0 }).text();
         console.log(`[ECH] warm-up complete in ${Date.now() - t0}ms`);
         // 诊断导出 trace：预热成败决定 config/dns/handshake 是否已热。
         // 此前原生侧全仓无 Diagnostics.trace 调用点，导出本会话段恒空
@@ -507,7 +507,12 @@ export async function getJarInfo() {
 
 const echKy = ky.create({
   // Generous timeout: the first request may have to bootstrap the ECH handshake.
+  // 2027-01-01(292) 对齐 Go upstreamReqBudget=20s：Go 先回明确错误，JS 30s
+  // 只作最后兜底。retry 默认 0：重试由 ao3Transport 统一层负责（最多 3 次
+  // GET），ky 内置 limit=2 会与之叠加成最坏 9 次上游请求，是“加载特别慢”
+  // 的放大器之一；ky 1.14 的 TimeoutError 默认不重试，但 502 等状态码会。
   timeout: 30000,
+  retry: 0,
   // AO3 的 session cookie 由 Go 代理的 cookiejar 统一管理。RN fetch 层
   // (Android OkHttp java.net.CookieManager) 会把 127.0.0.1 的 Set-Cookie 也存
   // 一份, 登出/清 jar 清不掉它 → 重试登录仍带旧 cookie ("already logged in")。
@@ -597,7 +602,7 @@ export async function echSelfTest() {
   }
   const t0 = Date.now();
   try {
-    const res = await echKy.get('https://archiveofourown.org/', { timeout: 30000 });
+    const res = await echKy.get('https://archiveofourown.org/', { timeout: 25000, retry: 0 });
     const ms = Date.now() - t0;
     const status = await getEchStatus();
     trackEvent('ech_self_test', { ok: true, ms, http: res.status });

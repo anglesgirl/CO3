@@ -61,7 +61,7 @@ func TestBuiltinSnapshotCurrent(t *testing.T) {
 	// AEX+DQBBCAAgACDi... 已于 2027-01-01 真机证实轮换失效。03:34Z 值
 	// (AEX+DQBB4AAgACAb...) 在同日晚间约 10:00Z 再次轮换失效(真机诊断
 	// 握手回落 cloudflare-ech.com 证书),下值经六端点复核一致。
-	want := "AEX+DQBBAQAgACCDj0xjI6HXPQGheM4ox8mH8kKzqQsFbPF+OutTUxsUYQAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
+	want := "AEX+DQBBNgAgACDxwiY3rIgLHE5qjRHYE9Rs3Zv6XHE3i3BybvqbVRqJSQAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
 	if builtinCFECHConfigB64 != want {
 		t.Errorf("builtin snapshot outdated, got %s", builtinCFECHConfigB64)
 	}
@@ -174,4 +174,84 @@ func TestRefreshECHConfigContextCanceledWhileWaiting(t *testing.T) {
 	if !contains(source, "refresh canceled") {
 		t.Fatalf("canceled refresh source = %q", source)
 	}
+}
+
+func TestECHRefreshCachePutGet(t *testing.T) {
+	// Reset cache state.
+	echRefreshMu2.Lock()
+	echRefreshCached = nil
+	echRefreshSrc = ""
+	echRefreshCachedAt = time.Time{}
+	echRefreshMu2.Unlock()
+	echRefreshCachePut([]byte{1, 2, 3}, "cloudflare-ech.com (forced refresh)")
+	b, src, ok := echRefreshCacheGet("archiveofourown.org")
+	if !ok || len(b) != 3 || b[0] != 1 {
+		t.Fatalf("refresh cache get got %v src=%q ok=%v", b, src, ok)
+	}
+	if src != "cloudflare-ech.com (forced refresh)" {
+		t.Fatalf("refresh cache src = %q", src)
+	}
+	// Static fallbacks must never be cached (would solidify a failed fetch).
+	echRefreshCachePut([]byte{9}, "built-in cloudflare public key (forced refresh)")
+	b2, _, ok2 := echRefreshCacheGet("archiveofourown.org")
+	if !ok2 || len(b2) != 3 {
+		t.Fatalf("static fallback polluted cache: %v ok=%v", b2, ok2)
+	}
+	// Expired entry must miss.
+	echRefreshMu2.Lock()
+	echRefreshCachedAt = time.Now().Add(-echRefreshCacheTTL - time.Second)
+	echRefreshMu2.Unlock()
+	if _, _, ok3 := echRefreshCacheGet("archiveofourown.org"); ok3 {
+		t.Fatal("expired refresh cache must miss")
+	}
+}
+
+func TestLocalECHFallbackReturnsBuiltin(t *testing.T) {
+	// Ensure no disk cache interferes: point cachePath at empty temp dir path
+	// that does not exist yet, so loadPublicECHCache misses and builtin wins.
+	oldPath := cachePath
+	cachePathMu.Lock()
+	cachePath = t.TempDir() + "/nonexistent-ech-cache.json"
+	cachePathMu.Unlock()
+	defer func() {
+		cachePathMu.Lock()
+		cachePath = oldPath
+		cachePathMu.Unlock()
+	}()
+	mu.Lock()
+	oldFb := fallbackECH
+	fallbackECH = nil
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		fallbackECH = oldFb
+		mu.Unlock()
+	}()
+	b, src := localECHFallback("archiveofourown.org")
+	if len(b) != 71 {
+		t.Fatalf("local fallback len = %d, want 71 (src=%q)", len(b), src)
+	}
+	if src != "built-in cloudflare public key" {
+		t.Fatalf("local fallback src = %q", src)
+	}
+}
+
+func TestDrainLogsKeepsTail(t *testing.T) {
+	logRingMu.Lock()
+	logRing = nil
+	logRingMu.Unlock()
+	for i := 0; i < 80; i++ {
+		noteLog("tail-test-%d", i)
+	}
+	out := DrainLogs()
+	if !contains(out, "tail-test-79") {
+		t.Fatal("drain must return latest line")
+	}
+	snap := SnapshotLogs()
+	if !contains(snap, "tail-test-79") {
+		t.Fatalf("snapshot after drain must keep tail, got %q", snap[:min(200, len(snap))])
+	}
+	logRingMu.Lock()
+	logRing = nil
+	logRingMu.Unlock()
 }

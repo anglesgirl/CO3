@@ -125,6 +125,51 @@ object EchProxyCore {
      * starting proxy (doh=三个网关端点) 即此竞态的直接证据。
      */
     fun ensureStarted(port: Int, doh: String, ipList: String): Int {
+        // Go Start() 同步执行三阶段优选（无缓存时 ≤10s）+ 监听绑定，调用方
+        // 多在 OkHttp 拦截器/桥线程上，直接同步等待会把首个请求卡满优选时长
+        // （2027-01-01 292 复盘：warmup 31213ms 的前段即含此同步等待）。
+        // 改为：锁内先判“已在跑且参数未变”直接返回；需要真正 Start 时在
+        // 后台线程异步执行，调用方通过 awaitStarted 等待就绪（拦截器已有
+        // awaitStarted→ensureStarted 自愈路径；桥线程同样先 await）。
+        // configChanged 判定与重启清缓存仍在锁内同步完成，保证参数语义不变。
+        var startingWaitLocal = false
+        synchronized(lock) {
+            val effDoh0 = doh.ifEmpty { lastDoh.ifEmpty { savedState().second }.ifEmpty { DEFAULT_DOH } }
+            val effIps0 = ipList.ifEmpty { lastIps.ifEmpty { savedState().third } }
+            val changed0 = effDoh0 != lastDoh || effIps0 != lastIps
+            if (runningPort != 0 && isListening(runningPort) && !changed0) {
+                traceProxy("boot.proxy_reused", runningPort, effDoh0, effIps0)
+                return runningPort
+            }
+            if (starting) {
+                // 已有后台启动在进行：标记等待后释放锁，在锁外等它完成，
+                // 避免并发 Start 撞 already running 后反复 stop/start。
+                // 注意：绝不能持 lock 睡眠等待——后台线程 startLocked 需要
+                // 同一把 lock 才能完成启动，持锁等待必然等满超时(292 复盘)。
+                startingWaitLocal = true
+            } else {
+                starting = true
+            }
+        }
+        if (startingWaitLocal) {
+            val waited = awaitStarted()
+            return waited
+        }
+        // 锁外在后台线程真正 Start；本调用方等待就绪后返回端口（与旧同步语义一致，
+        // 只是不再占住调用线程执行优选扫描——等待本身可被 OkHttp callTimeout 截断）。
+        Thread {
+            try {
+                startLocked(port, doh, ipList)
+            } finally {
+                synchronized(lock) { starting = false }
+            }
+        }.apply { isDaemon = true; name = "co-ech-start" }.start()
+        return awaitStarted()
+    }
+
+    @Volatile private var starting = false
+
+    private fun startLocked(port: Int, doh: String, ipList: String): Int {
         synchronized(lock) {
             // 恢复路径：本次没传参就用上次记下的（内存优先，其次落盘，
             // 最后原生内置默认端点——见 DEFAULT_DOH 注释，这是晚间真机
@@ -241,9 +286,19 @@ object EchProxyCore {
      * 启动完成后端口必定就绪（或确认启动失败），再返回。
      */
     fun awaitStarted(timeoutMs: Long = START_WAIT_MS): Int {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
+        // 软超时 timeoutMs(3s)：覆盖“后台线程还没来得及置 starting”的竞态窗口；
+        // 若确实已有后台启动在进行（starting=true），Go Start 无缓存优选最长
+        // 约 10s，须等到启动真正结束或硬上限 START_HARD_WAIT_MS，避免 3s 处
+        // 误判失败让桥/拦截器报 ECH_START_FAILED 后再从头重试（292 复盘）。
+        // 硬上限 12s 仍在 OkHttp callTimeout(75s) 与 JS ky(25s) 预算内。
+        val start = System.currentTimeMillis()
+        val softDeadline = start + timeoutMs
+        val hardDeadline = start + START_HARD_WAIT_MS
+        while (true) {
             if (runningPort != 0 && isListening(runningPort)) return runningPort
+            val now = System.currentTimeMillis()
+            if (now >= hardDeadline) break
+            if (now >= softDeadline && !starting) break
             try {
                 Thread.sleep(50)
             } catch (_: InterruptedException) {
@@ -255,6 +310,7 @@ object EchProxyCore {
     }
 
     private const val START_WAIT_MS = 3000L
+    private const val START_HARD_WAIT_MS = 12000L
 
     fun stop() {
         synchronized(lock) {

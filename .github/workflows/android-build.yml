@@ -136,7 +136,7 @@ jobs:
           cd ../android/app/libs
           unzip -p echproxy.aar classes.jar > /tmp/echproxy-classes.jar
           javap -classpath /tmp/echproxy-classes.jar echproxy.Echproxy \
-            | grep -E "void start|void stop|String jarInfo|String drainLogs|String lastStatus|String fetchTxt|void clearSessionCookies" \
+            | grep -E "void start|void stop|String jarInfo|String drainLogs|String snapshotLogs|String lastStatus|String fetchTxt|void clearSessionCookies" \
             || { echo "::error::Go 导出符号缺失（EchProxyCore 将编译失败）"; exit 1; }
           echo "✅ Echproxy 导出符号齐全（同进程 Go 代理通路可用）"
 

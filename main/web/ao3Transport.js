@@ -52,12 +52,14 @@ if (Platform.OS === 'android') {
  */
 const nativeKy = Platform.OS === 'ios'
   ? require('./echKy').default
-  // 超时对齐（2027-01-01 晚间真机）：Go 单次上游总预算 35s、OkHttp callTimeout
-  // 75s，此前 JS 30s 先于 Go 预算到期 → 用户只看到 ky TimeoutError 分类出的
-  // "ECH 请求失败（timeout）"，看不到 Go 侧 req.fail 真实阶段。改为 45s：
-  // 略大于 Go 35s 总预算，让 Go 先回明确错误（502 + stage 分类），JS 超时
-  // 只作最后兜底。GET 重试总时长上限由 ao3Request 的尝试次数控制（最多 3 次）。
-  : ky.create({ timeout: 45000 });
+  // 超时对齐（2027-01-01 晚间真机 + 292 复盘）：Go 单次上游总预算 20s、
+  // OkHttp callTimeout 75s。JS ky 超时须大于 Go 预算，让 Go 先回明确错误
+  // （502 + stage 分类），JS 超时只作最后兜底，故 25s。retry:0 关闭 ky 内置
+  // limit=2 重试——重试只由下方 ao3Request 统一层控制（GET 最多 3 次、
+  // 间隔 600/1500ms），避免 ky×ao3Transport×Go 三层叠加成最坏 9 次上游
+  // 请求、用户感知长时间转圈。冷启动预算耗尽时 Go 本地兜底立即建连，
+  // 正常路径远在 15s 内，25s 不误杀。
+  : ky.create({ timeout: 25000, retry: 0 });
 
 const AO3_HOSTS = new Set([
   'archiveofourown.org',

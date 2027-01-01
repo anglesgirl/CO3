@@ -61,9 +61,20 @@ const (
 	// 累加,加连接池排队,最坏可达 40s+(2027-01-01 晚间真机 req.fail
 	// dur=40.5s 实测)。OkHttp callTimeout=75s、JS ky 超时 30s,三层预算
 	// 错位时用户看到的只是长时间转圈后一个 timeout。用总预算 ctx 在
-	// ServeHTTP 层封顶 35s:预算内正常路径(实时拉新成功)远在 15s 内,
+	// ServeHTTP 层封顶 20s:预算内正常路径(实时拉新成功)远在 15s 内,
+	// 2027-01-01(292) 收紧 35s→20s：JS ky(echKy 30s / ao3Transport 45s) 与
+	// OkHttp callTimeout 75s 均大于此值，Go 先回 502+stage 分类，JS 不再
+	// 先抛 TimeoutError 把真实阶段吞掉；正常路径(缓存/快照/实时拉新成功)
+	// 远在 15s 内，不受影响。
 	// 超预算的病态串行重试被及时截断并回明确错误,不再吞掉整分钟。
-	upstreamReqBudget = 35 * time.Second
+	upstreamReqBudget = 20 * time.Second
+	// coldStartBudget 是冷启动 transportForContext 的总预算：A/AAAA 解析与
+	// ECH 实时拉新改为并行后，冷启动串行段理论最坏仍可达约 12s（DoH 总预算）
+	// +12s（第二路 HTTPS 拉新）=24s，超过 warmup 20s 的 ky 超时（2027-01-01
+	// 292 真机 warmup 31213ms 超时实测）。给冷启动阶段一个 15s 的独立预算：
+	// 预算内实时拉新优先，耗尽立即用落盘缓存/内置快照兜底建 transport，
+	// 首个真实请求在拨号层仍有 forced-refresh 自愈，绝不因拉新慢而断网。
+	coldStartBudget = 15 * time.Second
 )
 
 var (
@@ -119,7 +130,14 @@ func noteLog(format string, a ...any) {
 func DrainLogs() string {
 	logRingMu.Lock()
 	out := strings.Join(logRing, "\n")
-	logRing = nil
+	// 保留最近 50 行供诊断导出兜底：SnapshotLogs 正常时导出走拷贝不清，
+	// 此处保留尾部避免 JS 每 5s drain 把导出要读的段彻底清空（292 真机
+	// 导出 Go 内部日志为空的直接原因之一）。远程上报仍是增量 drain。
+	if len(logRing) > 50 {
+		logRing = append([]string(nil), logRing[len(logRing)-50:]...)
+	} else {
+		logRing = nil
+	}
 	logRingMu.Unlock()
 	return out
 }
@@ -861,7 +879,21 @@ func transportFor(host string) (http.RoundTripper, error) {
 	return transportForContext(context.Background(), host)
 }
 
+// transportBuildMu 是冷启动建 transport 的进程内单航班：首轮并发请求
+// (warmup + 浏览页 + WebView 子资源) 同时到达时只有一个 goroutine 真正
+// 执行 DoH 解析 + ECH 拉新，其余等待复用同一结果。旧逻辑无锁，N 个请求
+// 各自串行跑一遍冷启动（各占一份 DoH 预算与单航班刷新锁），是 292 真机
+// “加载特别慢” 的结构性放大器之一（2027-01-01）。
+var transportBuildMu = make(chan struct{}, 1)
+
 func transportForContext(ctx context.Context, host string) (http.RoundTripper, error) {
+	// 单航班等待可取消：请求 ctx 取消时立即返回，不陪冷启动等满。
+	select {
+	case transportBuildMu <- struct{}{}:
+		defer func() { <-transportBuildMu }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	hostsMu.Lock()
 	if hc, ok := hostConfs[host]; ok && hc.transport != nil {
 		hostsMu.Unlock()
@@ -870,8 +902,27 @@ func transportForContext(ctx context.Context, host string) (http.RoundTripper, e
 	doh, insecure := activeDoH, activeInse
 	hostsMu.Unlock()
 
+	// 冷启动总预算：解析与 ECH 拉新并行跑；15s 耗尽走缓存/快照兜底
+	// （见 coldStartBudget），保证首个请求不被拉新拖死。
+	coldCtx, coldCancel := context.WithTimeout(ctx, coldStartBudget)
+	defer coldCancel()
+
+	// 并行预拉 ECH 配置：与 A/AAAA 解析同时进行，冷启动串行段从
+	// “解析12s + 拉新12s”收敛为“max(解析, 拉新)”。仅 AS13335 主机需要
+	// ECH，是否为 AS13335 要等解析结果，故无条件预拉并在非 AS13335 时
+	// 丢弃——多一次 HTTPS 查询的代价远小于串行等待。
+	type echRes struct {
+		b   []byte
+		src string
+	}
+	echCh := make(chan echRes, 1)
+	go func() {
+		b, src := loadECHConfigWithFallbacksContext(coldCtx, host, doh)
+		echCh <- echRes{b, src}
+	}()
+
 	hc := &hostConf{}
-	if ips, err := resolveViaDoHContext(ctx, host, doh); err == nil {
+	if ips, err := resolveViaDoHContext(coldCtx, host, doh); err == nil {
 		hc.ips = ips
 		hc.as13335 = allCloudflareAS13335(ips)
 		setDNSInfo("%s: %d DoH address(es), AS13335=%v", host, len(ips), hc.as13335)
@@ -903,9 +954,22 @@ func transportForContext(ctx context.Context, host string) (http.RoundTripper, e
 	// 拿到后立即落盘,后续连接直接读缓存握手。
 	var _ech []byte
 	if hc.as13335 {
-		_ech, source := loadECHConfigWithFallbacksContext(ctx, host, doh)
+		// 取并行预拉结果；冷启动预算耗尽时预拉 goroutine 可能尚未返回，
+		// 立即用落盘缓存/内置快照兜底（loadECHConfigWithFallbacksContext
+		// 本身对这两级是纯本地读、不会阻塞），保证首个请求不被拉新拖死。
+		select {
+		case r := <-echCh:
+			_ech = r.b
+			hc.setECHSource(r.src)
+		case <-coldCtx.Done():
+			// 冷启动预算耗尽：只用本地兜底(落盘缓存/operator/内置快照)
+			// 立即建 transport，绝不再发起新一轮网络拉新；快照若已轮换
+			// 失效，拨号层 forced-refresh 会自愈。
+			b2, src2 := localECHFallback(host)
+			_ech = b2
+			hc.setECHSource(src2)
+		}
 		hc.setECH(_ech)
-		hc.setECHSource(source)
 		if len(_ech) > 0 {
 			setConfigInfo("%d bytes for %s", len(_ech), host)
 		} else {
@@ -1207,15 +1271,15 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 			}
 		}
 		// AS13335：ECH 主路径。当前配置为空（未拉到）时受保护域先强制刷新一次。
-			echList := hc.getECH()
-			echSource := hc.getECHSource()
+		echList := hc.getECH()
+		echSource := hc.getECHSource()
 		if len(echList) == 0 && protected {
 			noteLog("protected host %s has no ECH config; forcing refresh before handshake", host)
-				if b, src := refreshECHConfigContext(ctx, host); len(b) > 0 {
-					echList = b
-					echSource = src
-					hc.setECH(b)
-					hc.setECHSource(src)
+			if b, src := refreshECHConfigContext(ctx, host); len(b) > 0 {
+				echList = b
+				echSource = src
+				hc.setECH(b)
+				hc.setECHSource(src)
 				setConfigInfo("%d bytes for %s, source: %s", len(b), host, src)
 			}
 		}
@@ -1224,7 +1288,7 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 		if dialedIP != "" {
 			ordered = append([]string{dialedIP}, cands...)
 		}
-			tryRound := func(list []byte, source string, stopOnTimeout bool) (net.Conn, error, bool) {
+		tryRound := func(list []byte, source string, stopOnTimeout bool) (net.Conn, error, bool) {
 			var lastErr error
 			for _, cand := range ordered {
 				conn, herr, rej := echAttempt(cand, list)
@@ -1243,7 +1307,7 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 				}
 				lastErr = herr
 				noteLog("ECH handshake via %s failed for %s: %v", cand, host, herr)
-					if stopOnTimeout && isTimeoutError(herr) {
+				if stopOnTimeout && isTimeoutError(herr) {
 					return nil, herr, true
 				}
 				// 服务器给了 retry_configs：用新公钥在同一候选上兜底一次并缓存。
@@ -1269,7 +1333,7 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 			}
 			return nil, lastErr, false
 		}
-			if conn, herr, timedOut := tryRound(echList, echSource, true); herr == nil {
+		if conn, herr, timedOut := tryRound(echList, echSource, true); herr == nil {
 			return conn, nil
 		} else if protected {
 			if timedOut {
@@ -1280,11 +1344,11 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 			setShakeInfo("ECH failed for protected host %s (%v); forcing ECH config refresh and retrying all candidates", host, herr)
 			noteLog("protected host %s ECH round failed: %v; refreshing ECH config", host, herr)
 			fresh, src := refreshECHConfigContext(ctx, host)
-				if len(fresh) > 0 {
-					hc.setECH(fresh)
-					hc.setECHSource(src)
-					setConfigInfo("%d bytes for %s, source: %s", len(fresh), host, src)
-					if conn2, herr2, _ := tryRound(fresh, src, false); herr2 == nil {
+			if len(fresh) > 0 {
+				hc.setECH(fresh)
+				hc.setECHSource(src)
+				setConfigInfo("%d bytes for %s, source: %s", len(fresh), host, src)
+				if conn2, herr2, _ := tryRound(fresh, src, false); herr2 == nil {
 					return conn2, nil
 				} else {
 					setShakeInfo("FAILED protected host %s after ECH refresh (source=%s): %v; refusing plain TLS fallback", host, src, herr2)
@@ -1528,6 +1592,33 @@ type dohResp struct {
 // so the public ECH config could never be fetched or cached. The DoH endpoint
 // is a Cloudflare domain, so the same preferred CF edge IPs apply.
 // Returns nil when no preferred IPs are configured (use system DNS).
+// dohHostIPCache 缓存 DoH 端点域名解析结果（系统 DNS 3s 超时 + 内置快照兜底）。
+// dohDialContext 被 dohQueryContext 每端点每次调用，旧逻辑每次都重新
+// net.LookupHost（最坏 3s）并重复合并内置快照——冷启动拉新路径上这是
+// 每路查询都要付的固定税（2027-01-01 292 复盘）。解析一次缓存 5 分钟，
+// 系统 DNS 抖动时仍有内置快照兜底，不影响可用性。
+var (
+	dohHostIPMu    sync.Mutex
+	dohHostIPCache []string
+	dohHostIPAt    time.Time
+)
+
+const dohHostIPCacheTTL = 5 * time.Minute
+
+func dohHostIPsCached(doh string) []string {
+	dohHostIPMu.Lock()
+	defer dohHostIPMu.Unlock()
+	if len(dohHostIPCache) > 0 && time.Since(dohHostIPAt) < dohHostIPCacheTTL {
+		return append([]string(nil), dohHostIPCache...)
+	}
+	ips := resolveDoHHostIPs(doh)
+	if len(ips) > 0 {
+		dohHostIPCache = append([]string(nil), ips...)
+		dohHostIPAt = time.Now()
+	}
+	return ips
+}
+
 func dohDialContext() func(ctx context.Context, network, addr string) (net.Conn, error) {
 	mu.Lock()
 	custom := append([]string(nil), customIPs...)
@@ -1543,7 +1634,7 @@ func dohDialContext() func(ctx context.Context, network, addr string) (net.Conn,
 		hostsMu.Lock()
 		doh := activeDoH
 		hostsMu.Unlock()
-		custom = resolveDoHHostIPs(doh)
+		custom = dohHostIPsCached(doh)
 	}
 	if len(custom) == 0 {
 		return nil
@@ -1679,7 +1770,7 @@ func resolveViaDoHContext(ctx context.Context, host, endpoint string) ([]string,
 
 	go func() {
 		var ips []string
-			if dr, err := dohQueryContext(ctx, endpoint, host, "A"); err == nil {
+		if dr, err := dohQueryContext(ctx, endpoint, host, "A"); err == nil {
 			for _, a := range dr.Answer {
 				if a.Type == 1 && net.ParseIP(a.Data) != nil {
 					ips = append(ips, a.Data)
@@ -1692,7 +1783,7 @@ func resolveViaDoHContext(ctx context.Context, host, endpoint string) ([]string,
 	}()
 	go func() {
 		var ips []string
-			if dr, err := dohQueryContext(ctx, endpoint, host, "AAAA"); err == nil {
+		if dr, err := dohQueryContext(ctx, endpoint, host, "AAAA"); err == nil {
 			for _, a := range dr.Answer {
 				if a.Type == 28 && net.ParseIP(a.Data) != nil {
 					ips = append(ips, a.Data)
@@ -1947,7 +2038,10 @@ const cloudflareECHHost = "cloudflare-ech.com"
 // 对两个主机名给出的 ech= 全部一致为下值(TTL 46-300s,无并行双值),解码 71 字节。
 // ECH 公钥轮换频繁(当天多次),此快照仅作 DoH 全挂时的最后兜底;正常路径必须
 // 靠实时拉取(retry_configs/内置默认 DoH)自愈,绝不能依赖快照长期可用。
-const builtinCFECHConfigB64 = "AEX+DQBBAQAgACCDj0xjI6HXPQGheM4ox8mH8kKzqQsFbPF+OutTUxsUYQAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
+// 2027-01-01 23:40Z(292 复盘轮)再次轮换：六端点交叉核对一致为下值
+// (TTL 82-300s，无并行双值)，71 字节；292 内置值
+// AEX+DQBBAQAgACCDj0xj... 已失效。快照仍只作 DoH 全挂兜底。
+const builtinCFECHConfigB64 = "AEX+DQBBNgAgACDxwiY3rIgLHE5qjRHYE9Rs3Zv6XHE3i3BybvqbVRqJSQAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
 
 // builtinDoHHostIPs 是 Cloudflare Gateway DoH 端点域名当前解析的 IP 快照
 // (2026-08-13 实测 pieqllv9i7.cloudflare-gateway.com → 162.159.36.5/20)。
@@ -1976,6 +2070,32 @@ const defaultDoH = "https://pieqllv9i7.cloudflare-gateway.com/dns-query,https://
 // connections handshake straight from cache without another DoH round-trip.
 func loadECHConfigWithFallbacks(host, doh string) ([]byte, string) {
 	return loadECHConfigWithFallbacksContext(context.Background(), host, doh)
+}
+
+// localECHFallback 只读本地兜底（落盘缓存 → operator fallback → 内置快照），
+// 不发起任何网络请求。冷启动预算耗尽时用它立即建 transport，
+// 避免“兜底”分支再串行跑一轮 2×12s 实时拉新把预算吃光
+// （2027-01-01 292 复盘：default 分支误调 loadECHConfigWithFallbacksContext
+// 会在 Background ctx 下重跑完整拉新，等于没有预算）。
+func localECHFallback(host string) ([]byte, string) {
+	cachePathMu.RLock()
+	cp := cachePath
+	cachePathMu.RUnlock()
+	if cp != "" {
+		if b, ok := loadPublicECHCache(cp, host); ok && len(b) > 0 {
+			return b, "disk cache (live fetch failed)"
+		}
+	}
+	mu.Lock()
+	fb := append([]byte(nil), fallbackECH...)
+	mu.Unlock()
+	if len(fb) > 0 {
+		return fb, "operator fallback"
+	}
+	if b, err := base64.StdEncoding.DecodeString(builtinCFECHConfigB64); err == nil && len(b) > 0 {
+		return b, "built-in cloudflare public key"
+	}
+	return nil, "no ECHConfigList available"
 }
 
 func loadECHConfigWithFallbacksContext(ctx context.Context, host, doh string) ([]byte, string) {
@@ -2067,6 +2187,45 @@ func refreshECHConfig(host string) ([]byte, string) {
 	return refreshECHConfigContext(context.Background(), host)
 }
 
+// echRefreshCache 是单航班刷新结果的短 TTL 缓存：并发请求在同一次刷新
+// 期间排队等待后，旧逻辑拿到锁仍会再跑一遍完整拉新（2 路 HTTPS × 12s），
+// 排队者实际等待 = 等待 + 自己的完整拉新，串行放大（2027-01-01 292 复盘）。
+// 现在锁内先查缓存：TTL(10s) 内的结果直接复用；实时拉新成功才写入
+// 缓存（静态兜底不写，口径与落盘一致），保证“超时立即拉新”不被缓存吞掉
+// —— 超时发生在 TTL 之外或缓存为空时仍会真实拉新。
+var (
+	echRefreshMu2      sync.Mutex
+	echRefreshCached   []byte
+	echRefreshSrc      string
+	echRefreshCachedAt time.Time
+)
+
+const echRefreshCacheTTL = 10 * time.Second
+
+func echRefreshCacheGet(host string) ([]byte, string, bool) {
+	echRefreshMu2.Lock()
+	defer echRefreshMu2.Unlock()
+	if len(echRefreshCached) == 0 || time.Since(echRefreshCachedAt) >= echRefreshCacheTTL {
+		return nil, "", false
+	}
+	return append([]byte(nil), echRefreshCached...), echRefreshSrc, true
+}
+
+func echRefreshCachePut(b []byte, src string) {
+	if len(b) == 0 {
+		return
+	}
+	// 静态兜底来源不入缓存：与落盘口径一致，避免把一次拉新失败固化 10s。
+	if strings.Contains(src, "operator fallback") || strings.Contains(src, "built-in") {
+		return
+	}
+	echRefreshMu2.Lock()
+	echRefreshCached = append([]byte(nil), b...)
+	echRefreshSrc = src
+	echRefreshCachedAt = time.Now()
+	echRefreshMu2.Unlock()
+}
+
 func refreshECHConfigContext(ctx context.Context, host string) ([]byte, string) {
 	select {
 	case echRefreshMu <- struct{}{}:
@@ -2074,7 +2233,13 @@ func refreshECHConfigContext(ctx context.Context, host string) ([]byte, string) 
 	case <-ctx.Done():
 		return nil, "refresh canceled: " + ctx.Err().Error()
 	}
-	return refreshECHConfigLockedContext(ctx, host)
+	if b, src, ok := echRefreshCacheGet(host); ok {
+		noteLog("ech.refresh.cache_hit host=%s src=%s note=reuse recent forced refresh", host, src)
+		return b, src + " (refresh cache)"
+	}
+	b, src := refreshECHConfigLockedContext(ctx, host)
+	echRefreshCachePut(b, src)
+	return b, src
 }
 func refreshECHConfigLocked(host string) ([]byte, string) {
 	return refreshECHConfigLockedContext(context.Background(), host)
