@@ -814,21 +814,11 @@ const ChapterReader = ({
     };
   }, []);
 
-  // 翻译进度提示：由 state 统一驱动（不再每段都调 Toast.show，避免动画堆积）。
-  // 这是**唯一的**翻译进度来源 —— 底栏不重复显示，两个进度条就不会打架。
-  useEffect(() => {
-    if (translateProgress && translateProgress.total > 0) {
-      Toast.show({
-        type: 'success',
-        text2: `${t('reader_translate_progress')} ${translateProgress.done}/${translateProgress.total}`,
-        position: 'bottom',
-        bottomOffset: 80,
-        autoHide: false,
-      });
-    } else {
-      Toast.hide();
-    }
-  }, [translateProgress, t]);
+  // 翻译进度提示：页内小胶囊浮层（renderTranslateProgress），由 state 统一驱动。
+  // 不再用全局 Toast —— 旧 Toast 是宽 80%、带左侧绿竖条的 success 大框，
+  // bottomOffset 80 正好压在底栏滑杆上、还遮正文行（用户截图反馈）。
+  // 胶囊独立于工具栏显隐：点正文藏顶/底栏时胶囊保留（否则翻译中看不到进度，
+  // 且顶栏翻译按钮的转圈也随顶栏隐藏）；翻译结束 translateProgress 清空即消失。
 
   const handleForwardButton = useCallback(async () => {
     if (hasNextChapter) {
@@ -1247,6 +1237,44 @@ const ChapterReader = ({
     </Animated.View>
   );
 
+  // 翻译进度胶囊：贴底栏上方居中，左右留边距，不与底栏滑杆/正文主行重叠。
+  // bottom 与底栏顶部对齐计算：底栏 paddingBottom(20) + progressContainer 高 60 + 间隙 8。
+  // pointerEvents=none，不挡点正文唤出工具栏；不跟 fadeAnim 走（翻译中常驻可见）。
+  const renderTranslateProgress = () => {
+    if (!translateProgress || !translateProgress.total) return null;
+    const pct = Math.min(
+      1,
+      Math.max(0, translateProgress.done / translateProgress.total),
+    );
+    return (
+      <View style={styles.translateProgressCapsule} pointerEvents="none">
+        <ActivityIndicator size="small" color={currentTheme.primaryColor} />
+        <Text
+          style={[styles.translateProgressText, { color: currentTheme.textColor }]}
+          numberOfLines={1}
+        >
+          {`${t('reader_translate_progress')} ${translateProgress.done}/${translateProgress.total}`}
+        </Text>
+        <View
+          style={[
+            styles.translateProgressTrack,
+            { backgroundColor: currentTheme.inputBackground },
+          ]}
+        >
+          <View
+            style={[
+              styles.translateProgressFill,
+              {
+                backgroundColor: currentTheme.primaryColor,
+                width: `${Math.round(pct * 100)}%`,
+              },
+            ]}
+          />
+        </View>
+      </View>
+    );
+  };
+
   const renderPullIndicator = () => {
     if (!hasNextChapter || pullDistance <= 0) return null;
 
@@ -1314,6 +1342,7 @@ const ChapterReader = ({
         {renderPullIndicator()}
         {renderTopBar()}
         {renderBottomBar()}
+        {renderTranslateProgress()}
         {renderCommentsButton()}
 
         <Modal
@@ -1518,6 +1547,37 @@ const styles = StyleSheet.create({
   progressText: {
     fontSize: 14,
     fontWeight: '600',
+  },
+  translateProgressCapsule: {
+    position: 'absolute',
+    bottom: Platform.OS === 'ios' ? 98 : 88,
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,255,255,0.92)',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.18,
+    shadowRadius: 3,
+    elevation: 4,
+  },
+  translateProgressText: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  translateProgressTrack: {
+    width: 56,
+    height: 4,
+    borderRadius: 2,
+    overflow: 'hidden',
+  },
+  translateProgressFill: {
+    height: '100%',
+    borderRadius: 2,
   },
   chapterInfo: {
     fontSize: 12,

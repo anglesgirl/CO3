@@ -38,7 +38,7 @@ android {
         applicationId "com.anglesgirl.co3"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 30
+        versionCode 31
         // ECH 测试包标识：上游版本 + ech-test 后缀，与上游 RC2 正式包区分。
         versionName "V0.1.0-RC2-ech-test"
         ndk {
