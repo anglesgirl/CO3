@@ -142,6 +142,63 @@ if (currentChapterIndex <= 0) {
  * @param {string} chapterId - Chapter ID
  * @param {string} chapterTitle - Chapter title
  */
+/**
+ * Navigate to an arbitrary chapter by index (reader top-bar chapter list).
+ * Same loading/history behaviour as next/previous; only the target differs.
+ * @param {Object} params - Navigation parameters
+ * @param {string} params.workId - Current work ID
+ * @param {Array} params.chapterList - Array of chapter objects with id and title
+ * @param {number} params.targetIndex - Index of the chapter to open
+ * @param {number} params.currentChapterIndex - Current chapter index
+ * @param {Object} params.currentTheme - Theme object
+ * @param {Function} params.onChapterChange - Callback when chapter changes
+ * @param {Object} params.historyDAO - History storage access object
+ * @returns {Promise<Object|null>} - New chapter data or null if no-op
+ */
+export const navigateToChapterIndex = async ({
+                                                workId,
+                                                chapterList,
+                                                targetIndex,
+                                                currentChapterIndex,
+                                                currentTheme,
+                                                onChapterChange,
+                                                historyDAO,
+                                                settingsDAO
+                                              }) => {
+  if (!chapterList || targetIndex < 0 || targetIndex >= chapterList.length) {
+    console.log('Target chapter out of range');
+    return null;
+  }
+  if (targetIndex === currentChapterIndex) return null;
+  const targetChapter = chapterList[targetIndex];
+  if (!targetChapter) {
+    console.log('Target chapter not found in chapter list');
+    return null;
+  }
+  const targetContent = await fetchChapterWithTheme(
+    workId,
+    targetChapter.id,
+    currentTheme,
+    settingsDAO
+  );
+  if (historyDAO) {
+    await recordChapterRead(historyDAO, workId, targetChapter.id, targetChapter.title);
+  }
+  const chapterData = {
+    workId,
+    chapterId: targetChapter.id,
+    chapterTitle: targetChapter.title,
+    chapterIndex: targetIndex,
+    htmlContent: targetContent,
+    hasNextChapter: targetIndex < chapterList.length - 1,
+    hasPreviousChapter: targetIndex > 0,
+  };
+  if (onChapterChange) {
+    onChapterChange(chapterData);
+  }
+  return chapterData;
+};
+
 const recordChapterRead = async (historyDAO, workId, chapterId, chapterTitle) => {
   try {
     if (!historyDAO || !historyDAO.addHistoryEntry) {

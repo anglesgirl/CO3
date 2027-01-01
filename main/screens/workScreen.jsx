@@ -30,6 +30,7 @@ import ChapterReader from './chapterReader';
 import {
   navigateToNextChapter,
   navigateToPreviousChapter,
+  navigateToChapterIndex,
 } from '../utils/ChapterNavigationHelpers';
 import sendKudo from '../web/other/kudoRequest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -418,6 +419,54 @@ export const ReaderWrapper = ({ route }) => {
     settingsDAO,
   ]);
 
+  // 阅读页顶栏「章节目录」点选跳章：与上一章/下一章同一套加载逻辑，
+  // 只是目标索引任意；顺带预取其后章节（downloadWhileReading 设置时）。
+  const handleSelectChapter = useCallback(async (index) => {
+    try {
+      if (loading || !chapterList?.[index]) return;
+      if (index === chapterData.chapterIndex) return;
+      setError();
+      setLoading(true);
+      await navigateToChapterIndex({
+        workId: chapterData.workId,
+        chapterList: chapterList,
+        targetIndex: index,
+        currentChapterIndex: chapterData.chapterIndex,
+        currentTheme: currentTheme,
+        onChapterChange: handleChapterChange,
+        historyDAO,
+        settingsDAO,
+      });
+      if (!jsonSettings) {
+        jsonSettings = await getJsonSettings(chapterData);
+      }
+      if (
+        jsonSettings?.downloadWhileReading &&
+        (await libraryDAO.isInLibrary(chapterData.workId))
+      ) {
+        for (let i = 0; i < jsonSettings?.downloadWhileReading; i++) {
+          const idx = index + 1 + i;
+          if (chapterList.length <= idx) break;
+          await addToDownloadQueue({
+            workId: chapterData.workId,
+            chapterId: chapterList[idx].id,
+          });
+        }
+        processQueue();
+      }
+    } catch (error) {
+      console.log(error);
+      setError(error);
+    }
+  }, [
+    loading,
+    chapterData,
+    chapterList,
+    currentTheme,
+    historyDAO,
+    settingsDAO,
+  ]);
+
   if (error) {
     return (
       <SafeAreaView
@@ -471,6 +520,8 @@ export const ReaderWrapper = ({ route }) => {
           hasPreviousChapter={chapterData.hasPreviousChapter}
           onNextChapter={handleNextChapter}
           onPreviousChapter={handlePreviousChapter}
+          chapterList={chapterList}
+          onSelectChapter={handleSelectChapter}
           settingsDAO={settingsDAO}
           progressDAO={progressDAO}
           historyDAO={historyDAO}

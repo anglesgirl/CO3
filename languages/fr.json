@@ -407,6 +407,12 @@
   "reader_release_next": "Relâcher pour le prochain chapitre",
   "reader_error_fallback": "Quelque chose s'est pétée la gueule si vous voyez ceci",
   "reader_error_opening_link": "Erreur de l'ouverture de lien",
+  "reader_chapters": "Chapitres",
+  "reader_chapters_hint": "Ouvrir la liste des chapitres pour choisir un chapitre",
+  "reader_translate": "Traduire ce chapitre",
+  "reader_translate_hint": "Traduire ce chapitre paragraphe par paragraphe ; la traduction apparaît sous le texte original",
+  "reader_translate_done": "Chapitre traduit (touchez pour retraduire)",
+  "common_close": "Fermer",
 
   "global_search_search_in_library": "Rechercher dans la bibliothèque",
   "global_search_start_searching": "Commencer la recherche",

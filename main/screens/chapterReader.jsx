@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Animated,
+  FlatList,
   Linking,
   Modal,
   NativeEventEmitter,
@@ -229,6 +231,8 @@ const ChapterReader = ({
                          kudoHistoryDAO,
                          chapterDAO,
                          workDAO,
+                         chapterList,
+                         onSelectChapter,
                        }) => {
   const { t } = useTranslation();
 
@@ -238,6 +242,7 @@ const ChapterReader = ({
   const [webViewReady, setWebViewReady] = useState(false);
   const [isIncognitoMode, setIsIncognitoMode] = useState(false);
   const [commentsVisible, setCommentsVisible] = useState(false);
+  const [chaptersVisible, setChaptersVisible] = useState(false);
   const [initialProgressLoaded, setInitialProgressLoaded] = useState(false);
   const [initialScrollAttempted, setInitialScrollAttempted] = useState(false);
   const [size, setSize] = useState(1);
@@ -572,8 +577,9 @@ const ChapterReader = ({
     // 抢占跑道：之前没跑完的翻译（本页或别页）到此为止，不再续发新请求
     const myTurn = await takeTranslationTurn();
     const alive = () => isCurrentTurn(myTurn) && !translateCancelledRef.current;
-    // 点翻译后立刻收起底栏：否则它会遮住正文（用户反馈过）
-    setBarsVisible(false);
+    // 翻译按钮已统一到顶栏（紧邻章节目录按钮）：翻译期间顶栏保持可见，
+    // 按钮上的转圈/进度就是状态来源。不再收起底栏——旧实现收底栏是因为
+    // 底部按钮会遮正文，现在入口在顶部，不存在这个问题。
     try {
       // 1) 从已渲染的 DOM 取段落：items=文本，idxs=真实 DOM 序号（空段已跳过）
       const seg = await new Promise((resolve) => {
@@ -1092,7 +1098,7 @@ const ChapterReader = ({
             color={currentTheme.textColor}
           />
         </TouchableOpacity>
-        <View>
+        <View style={styles.titleTextContainer}>
           <Text
             style={[styles.workTitle, { color: currentTheme.textColor }]}
             numberOfLines={1}
@@ -1119,6 +1125,40 @@ const ChapterReader = ({
             {t('reader_incognito_mode')}
           </Text>
         )}
+        {/* 顶栏按钮组：章节目录 + 翻译 —— 同位置、同热区、同显隐（跟顶栏走） */}
+        {!!chapterList?.length && (
+          <TouchableOpacity
+            style={styles.topBarButton}
+            onPress={() => setChaptersVisible(true)}
+            accessibilityLabel={t('reader_chapters')}
+            accessibilityHint={t('reader_chapters_hint')}
+          >
+            <Icon name="list" size={24} color={currentTheme.textColor} />
+          </TouchableOpacity>
+        )}
+        <TouchableOpacity
+          style={[styles.topBarButton, translating ? styles.topBarButtonDisabled : null]}
+          onPress={handleTranslate}
+          disabled={translating}
+          accessibilityLabel={
+            translating
+              ? `${t('reader_translate_progress')}${translateProgress ? ` ${translateProgress.done}/${translateProgress.total}` : ''}`
+              : translated
+                ? t('reader_translate_done')
+                : t('reader_translate')
+          }
+          accessibilityHint={t('reader_translate_hint')}
+        >
+          {translating ? (
+            <ActivityIndicator size="small" color={currentTheme.primaryColor} />
+          ) : (
+            <Icon
+              name="translate"
+              size={24}
+              color={translated ? currentTheme.primaryColor : currentTheme.textColor}
+            />
+          )}
+        </TouchableOpacity>
       </View>
     </Animated.View>
   );
@@ -1188,24 +1228,8 @@ const ChapterReader = ({
         </TouchableOpacity>
       )}
       {/* 本页翻译：点击后才开始翻，原文保留、译文逐段追加在下方 */}
-      <TouchableOpacity
-        style={[
-          styles.navButton,
-          {
-            backgroundColor: currentTheme.cardBackground,
-            marginLeft: 8,
-            opacity: translating ? 0.5 : 1,
-          },
-        ]}
-        onPress={handleTranslate}
-        disabled={translating}
-      >
-        <Icon
-          name="translate"
-          size={22}
-          color={translated ? currentTheme.primaryColor : currentTheme.iconColor}
-        />
-      </TouchableOpacity>
+      {/* 翻译入口已统一到顶栏（紧邻章节目录按钮），底部不再保留第二套入口，
+          避免两处状态不一致；翻译逻辑 handleTranslate 未变。 */}
     </Animated.View>
   );
 
@@ -1302,6 +1326,91 @@ const ChapterReader = ({
             workOrChapterId={chapterID || workId} chapterDAO={chapterDAO} historyDAO={historyDAO} kudoHistoryDAO={kudoHistoryDAO}
             libraryDAO={libraryDAO} progressDAO={progressDAO} setScreens={setScreens} settingsDAO={settingsDAO} workDAO={workDAO}
           />
+        </Modal>
+
+        <Modal
+          transparent
+          visible={chaptersVisible}
+          animationType="fade"
+          onRequestClose={() => setChaptersVisible(false)}
+        >
+          <TouchableOpacity
+            style={styles.chapterListOverlay}
+            activeOpacity={1}
+            onPress={() => setChaptersVisible(false)}
+          >
+            <TouchableOpacity
+              style={[
+                styles.chapterListSheet,
+                { backgroundColor: currentTheme.cardBackground },
+              ]}
+              activeOpacity={1}
+              onPress={() => {}}
+            >
+              <View style={styles.chapterListHeader}>
+                <Text
+                  style={[styles.chapterListHeaderText, { color: currentTheme.textColor }]}
+                  numberOfLines={1}
+                >
+                  {t('reader_chapters')}
+                </Text>
+                <TouchableOpacity
+                  style={styles.topBarButton}
+                  onPress={() => setChaptersVisible(false)}
+                  accessibilityLabel={t('common_close')}
+                >
+                  <Icon name="close" size={24} color={currentTheme.textColor} />
+                </TouchableOpacity>
+              </View>
+              <FlatList
+                data={chapterList || []}
+                keyExtractor={(item, idx) => `${item.id ?? idx}`}
+                initialScrollIndex={
+                  currentChapterIndex > 0
+                    ? Math.max(0, currentChapterIndex - 2)
+                    : 0
+                }
+                getItemLayout={(_, idx) => ({
+                  length: 52,
+                  offset: 52 * idx,
+                  index: idx,
+                })}
+                renderItem={({ item, index }) => {
+                  const isCurrent = index === currentChapterIndex;
+                  return (
+                    <TouchableOpacity
+                      style={styles.chapterListItem}
+                      onPress={() => {
+                        setChaptersVisible(false);
+                        if (!isCurrent) onSelectChapter?.(index);
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.chapterListItemText,
+                          {
+                            color: isCurrent
+                              ? currentTheme.primaryColor
+                              : currentTheme.textColor,
+                          },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {item.title || item.name || `${index + 1}`}
+                      </Text>
+                      {isCurrent && (
+                        <Icon
+                          name="check"
+                          size={20}
+                          color={currentTheme.primaryColor}
+                        />
+                      )}
+                    </TouchableOpacity>
+                  );
+                }}
+              />
+            </TouchableOpacity>
+          </TouchableOpacity>
         </Modal>
       </View>
     </GestureHandlerRootView>
@@ -1443,6 +1552,52 @@ const styles = StyleSheet.create({
   backTouchable: {
     paddingLeft: 4,
     paddingRight: 16,
+  },
+  titleTextContainer: {
+    flex: 1,
+  },
+  topBarButton: {
+    width: 44,
+    height: 44,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  topBarButtonDisabled: {
+    opacity: 0.5,
+  },
+  chapterListOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.5)',
+    justifyContent: 'flex-end',
+  },
+  chapterListSheet: {
+    maxHeight: '70%',
+    borderTopLeftRadius: 16,
+    borderTopRightRadius: 16,
+    paddingHorizontal: 8,
+    paddingBottom: 12,
+  },
+  chapterListHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  chapterListHeaderText: {
+    fontSize: 16,
+    fontWeight: '600',
+  },
+  chapterListItem: {
+    height: 52,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+  },
+  chapterListItemText: {
+    fontSize: 15,
+    flex: 1,
   },
 });
 
