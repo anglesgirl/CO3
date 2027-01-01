@@ -66,9 +66,19 @@ class ReactNativeEchFactory : OkHttpClientFactory {
                 }
                 // 端口自愈：未启动或已失效（进程被杀后）→ 先拉起再改写；
                 // 拉起失败直接抛错，这次请求失败，绝不直连。
+                // 2027-01-01 晚间真机根因链：MainApplication 在后台线程异步
+                // 启动 Go 代理，JS 首个请求到达时端口可能尚未就绪——旧逻辑
+                // 只判 port==0 立即 ensureStarted 撞锁排队（等后台启动线程
+                // 释放锁后实际已起来，靠的是运气）。改为先同步等正在进行的
+                // 启动完成（awaitStarted 最多 3s），仍未就绪才主动拉起；
+                // ensureStarted 内部对空参已兜底原生默认 DoH 端点（见
+                // EchProxyCore.DEFAULT_DOH），不会再出现 activeDoH 为空。
                 var port = EchProxyCore.port
                 if (port == 0 || !EchProxyCore.isListening(port)) {
-                    port = EchProxyCore.ensureStarted(0, "", "")
+                    port = EchProxyCore.awaitStarted()
+                    if (port == 0) {
+                        port = EchProxyCore.ensureStarted(0, "", "")
+                    }
                 }
                 if (port == 0) {
                     throw IOException("ECH proxy unavailable; refusing direct AO3 request")

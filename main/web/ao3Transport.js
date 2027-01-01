@@ -1,6 +1,44 @@
 import ky from 'ky';
 import { Platform } from 'react-native';
 import { diagEvent } from '../utils/diag';
+import { NativeModules } from 'react-native';
+
+// 【我方 ECH 接入点 · 2027-01-01 晚间真机根因修复】安卓业务请求走本文件的
+// ky（OkHttp 工厂改写到本地 Go 代理），echKy.js 只在打开调试/导出页时才被
+// import 加载——JS 带 DoH 参数调 EchProxyModule.start() 在日常使用中根本不
+// 发生，Go 侧 activeDoH 恒为空、实时拉取 ECH 配置永远失败（晚间诊断实锤：
+// 全程 no DoH endpoint configured + built-in 快照握手被拒）。
+// 这里在安卓启动时主动把默认 DoH 端点（与 echKy.js DEFAULT_DOH_FALLBACKS
+// 同值）带给 Go 代理；原生 EchProxyCore 内部已有 DEFAULT_DOH 兜底，本调用
+// 主要是让 JS 配置段（用户在设置页改过的值）能优先生效并留日志证据。
+// iOS 仍走 echKy 默认实例（模块加载即 initEch 带参启动），不受影响。
+const ANDROID_DEFAULT_DOH =
+  'https://pieqllv9i7.cloudflare-gateway.com/dns-query,' +
+  'https://m2b4x7vw98.cloudflare-gateway.com/dns-query,' +
+  'https://dz1598pphb.cloudflare-gateway.com/dns-query';
+
+if (Platform.OS === 'android') {
+  const mod = NativeModules.EchProxy;
+  if (mod && typeof mod.start === 'function') {
+    // 不 await：启动在原生侧幂等，后台线程完成后端口即可用；失败仅打日志，
+    // 真实请求仍会经 OkHttp 工厂自愈（ensureStarted + DEFAULT_DOH 兜底）。
+    mod
+      .start(0, ANDROID_DEFAULT_DOH, '')
+      .then(port => {
+        diagEvent('ao3_transport_proxy_ready', {
+          platform: 'android',
+          port: String(port ?? ''),
+          hasDoh: 'true',
+        });
+      })
+      .catch(e => {
+        diagEvent('ao3_transport_proxy_start_fail', {
+          platform: 'android',
+          error: String(e?.message ?? e).slice(0, 160),
+        });
+      });
+  }
+}
 
 /**
  * AO3 唯一业务传输门面。
@@ -14,7 +52,12 @@ import { diagEvent } from '../utils/diag';
  */
 const nativeKy = Platform.OS === 'ios'
   ? require('./echKy').default
-  : ky.create({ timeout: 30000 });
+  // 超时对齐（2027-01-01 晚间真机）：Go 单次上游总预算 35s、OkHttp callTimeout
+  // 75s，此前 JS 30s 先于 Go 预算到期 → 用户只看到 ky TimeoutError 分类出的
+  // "ECH 请求失败（timeout）"，看不到 Go 侧 req.fail 真实阶段。改为 45s：
+  // 略大于 Go 35s 总预算，让 Go 先回明确错误（502 + stage 分类），JS 超时
+  // 只作最后兜底。GET 重试总时长上限由 ao3Request 的尝试次数控制（最多 3 次）。
+  : ky.create({ timeout: 45000 });
 
 const AO3_HOSTS = new Set([
   'archiveofourown.org',

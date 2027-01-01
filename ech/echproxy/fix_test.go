@@ -32,8 +32,10 @@ func TestBuiltinSnapshotCurrent(t *testing.T) {
 	// 2027-01-01 live 值：cloudflare-dns.com / one.one.one.one /
 	// dns.google / 三个 cloudflare-gateway 端点对 cloudflare-ech.com 与
 	// archiveofourown.org 给出的 ech= 全部一致；2026-12-31 晚间值
-	// AEX+DQBBCAAgACDi... 已于 2027-01-01 真机证实轮换失效。
-	want := "AEX+DQBB4AAgACAbSooytWMoE9pEFJpwpzPMfI+KBw9V1D3nkUmSW7AdXQAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
+	// AEX+DQBBCAAgACDi... 已于 2027-01-01 真机证实轮换失效。03:34Z 值
+	// (AEX+DQBB4AAgACAb...) 在同日晚间约 10:00Z 再次轮换失效(真机诊断
+	// 握手回落 cloudflare-ech.com 证书),下值经六端点复核一致。
+	want := "AEX+DQBBAQAgACCDj0xjI6HXPQGheM4ox8mH8kKzqQsFbPF+OutTUxsUYQAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
 	if builtinCFECHConfigB64 != want {
 		t.Errorf("builtin snapshot outdated, got %s", builtinCFECHConfigB64)
 	}

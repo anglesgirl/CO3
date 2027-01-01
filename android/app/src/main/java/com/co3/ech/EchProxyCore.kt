@@ -55,6 +55,27 @@ object EchProxyCore {
     val port: Int get() = runningPort
     val baseUrl: String get() = "http://127.0.0.1:$runningPort"
 
+    /**
+     * 原生内置默认 DoH 端点（与 JS 侧 echKy.js 的 DEFAULT_DOH_FALLBACKS 同值）。
+     *
+     * 【2027-01-01 晚间真机根因】安卓业务流量走 OkHttp 工厂直连本地 Go 代理，
+     * echKy.js 只在打开调试/导出页时才被 import 加载（logExport.js），日常使用
+     * 中 JS 带 DoH 参数的 EchProxyModule.start() 根本不发生；MainApplication
+     * 空参抢启后 Go 侧 activeDoH 恒为空 → 实时拉取 ECH 配置永远失败
+     * （"no DoH endpoint configured"），只能用已轮换失效的内置快照握手 →
+     * 回落 cloudflare-ech.com 默认证书被拒 → fail-closed 502 →
+     * 浏览页长时间转圈后 timeout。be60957 的"参数不一致重启"对此路径无效：
+     * JS 带参启动压根没被调用，比较无从触发。
+     *
+     * 因此原生侧兜底：内存/落盘都没有历史参数时用这组默认端点启动 Go，
+     * 与 Go 侧 defaultDoH 双层兜底；用户在设置页手配的值（JS 写入
+     * AsyncStorage 后经桥传入）仍优先于默认值。
+     */
+    const val DEFAULT_DOH =
+        "https://pieqllv9i7.cloudflare-gateway.com/dns-query," +
+            "https://m2b4x7vw98.cloudflare-gateway.com/dns-query," +
+            "https://dz1598pphb.cloudflare-gateway.com/dns-query"
+
     private fun prefs() = appContext?.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
     private fun savedPort(): Int = try {
@@ -105,8 +126,10 @@ object EchProxyCore {
      */
     fun ensureStarted(port: Int, doh: String, ipList: String): Int {
         synchronized(lock) {
-            // 恢复路径：本次没传参就用上次记下的（内存优先，其次落盘）。
-            val effDoh = doh.ifEmpty { lastDoh.ifEmpty { savedState().second } }
+            // 恢复路径：本次没传参就用上次记下的（内存优先，其次落盘，
+            // 最后原生内置默认端点——见 DEFAULT_DOH 注释，这是晚间真机
+            // "activeDoH 恒为空"的根治点）。
+            val effDoh = doh.ifEmpty { lastDoh.ifEmpty { savedState().second }.ifEmpty { DEFAULT_DOH } }
             val effIps = ipList.ifEmpty { lastIps.ifEmpty { savedState().third } }
             val configChanged = effDoh != lastDoh || effIps != lastIps
             if (runningPort != 0 && isListening(runningPort)) {
@@ -210,6 +233,28 @@ object EchProxyCore {
         if (isRunning) return runningPort
         return ensureStarted(0, lastDoh, lastIps)
     }
+
+    /**
+     * 请求线程专用自愈：等一次正在进行的启动完成（最多 [START_WAIT_MS]），
+     * 避免 OkHttp 拦截器在 MainApplication 后台线程尚未启动完 Go 代理时
+     * 各自触发 ensureStarted 撞锁排队、或误判 port==0 抛 fail-closed。
+     * 启动完成后端口必定就绪（或确认启动失败），再返回。
+     */
+    fun awaitStarted(timeoutMs: Long = START_WAIT_MS): Int {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (runningPort != 0 && isListening(runningPort)) return runningPort
+            try {
+                Thread.sleep(50)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+        }
+        return if (runningPort != 0 && isListening(runningPort)) runningPort else 0
+    }
+
+    private const val START_WAIT_MS = 3000L
 
     fun stop() {
         synchronized(lock) {

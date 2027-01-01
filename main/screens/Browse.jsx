@@ -62,6 +62,37 @@ const BrowseScreen = ({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
 
+  // 加载看门狗（2027-01-01 晚间真机）：正常路径下底层超时（Go 总预算 35s /
+  // JS ky 45s）会先于此触发并走 catch → setLoading(false) 显示错误态；
+  // 若出现任何未预见的挂起（请求 Promise 永不 settle 等），60s 后强制退出
+  // loading 并给出可重试的错误态，杜绝无限转圈。
+  const loadWatchdogRef = useRef(null);
+  const armLoadWatchdog = useCallback(() => {
+    if (loadWatchdogRef.current) {
+      clearTimeout(loadWatchdogRef.current);
+    }
+    loadWatchdogRef.current = setTimeout(() => {
+      setLoading(false);
+      setLoadingMore(false);
+      setRefreshing(false);
+      setError(prev =>
+        prev ?? {
+          message:
+            '加载超时（60 秒无响应）。请检查网络后重试；如仍失败请导出诊断日志。',
+          status: 'Timeout',
+          statusText: 'Load Watchdog',
+        },
+      );
+    }, 60000);
+  }, []);
+  const clearLoadWatchdog = useCallback(() => {
+    if (loadWatchdogRef.current) {
+      clearTimeout(loadWatchdogRef.current);
+      loadWatchdogRef.current = null;
+    }
+  }, []);
+  useEffect(() => clearLoadWatchdog, [clearLoadWatchdog]);
+
   const [searchMounted, setSearchMounted] = useState(true); // mount once, never unmount
   const slideAnim = useRef(
     new Animated.Value(Dimensions.get('window').height),
@@ -128,6 +159,7 @@ const BrowseScreen = ({
       if (loadingMore && !reset) return;
       if (!reset && !hasMore) return;
 
+      armLoadWatchdog();
       try {
         if (reset) {
           setLoading(true);
@@ -182,12 +214,13 @@ const BrowseScreen = ({
           setHasMore(false);
         }
       } finally {
+        clearLoadWatchdog();
         setLoading(false);
         setLoadingMore(false);
         setRefreshing(false);
       }
     },
-    [tagMode, appliedFilters, currentPage, hasMore, loadingMore],
+    [tagMode, appliedFilters, currentPage, hasMore, loadingMore, armLoadWatchdog, clearLoadWatchdog],
   );
 
   useEffect(() => {

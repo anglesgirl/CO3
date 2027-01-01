@@ -56,6 +56,14 @@ const (
 	// 避免每次启动/换 host 都实时查 DoH。兜底配置(server retry_configs / 目标
 	// 自身 ech= / operator fallback)同样缓存,失败后降级普通 TLS。
 	publicECHCacheTTL = 5 * time.Hour
+	// upstreamReqBudget 是单次上游请求的总预算:hostDialContext 里逐 IP
+	// ECH 握手(5s/次)+强制刷新(DoH 拉新最坏 2×12s)+第二轮逐 IP 握手串行
+	// 累加,加连接池排队,最坏可达 40s+(2027-01-01 晚间真机 req.fail
+	// dur=40.5s 实测)。OkHttp callTimeout=75s、JS ky 超时 30s,三层预算
+	// 错位时用户看到的只是长时间转圈后一个 timeout。用总预算 ctx 在
+	// ServeHTTP 层封顶 35s:预算内正常路径(实时拉新成功)远在 15s 内,
+	// 超预算的病态串行重试被及时截断并回明确错误,不再吞掉整分钟。
+	upstreamReqBudget = 35 * time.Second
 )
 
 var (
@@ -531,7 +539,14 @@ func Start(listen, target, echB64, doh, ipList, cpArg string, insecure bool) err
 
 	// Remember the settings so every requested host can be resolved the same way.
 	hostsMu.Lock()
-	activeDoH, activeInse = doh, insecure
+	// 空 doh 兜底默认端点(见 defaultDoH):安卓原生空参启动(MainApplication/
+	// OkHttp 工厂自愈/前台恢复)必须自带拉新能力,否则 activeDoH 为空时
+	// 实时拉取 ECH 配置永远失败。JS 显式传入的非空 doh 优先,不覆盖。
+	effDoH := strings.TrimSpace(doh)
+	if effDoH == "" {
+		effDoH = defaultDoH
+	}
+	activeDoH, activeInse = effDoH, insecure
 	hostConfs = map[string]*hostConf{}
 	hostsMu.Unlock()
 
@@ -540,8 +555,15 @@ func Start(listen, target, echB64, doh, ipList, cpArg string, insecure bool) err
 		Transport: &hostRouter{},
 		Jar:       jar,
 		Timeout:   60 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
+		// 跟随重定向(2027-01-01 晚间真机实测):此前 ErrUseLastResponse 把
+		// 全部 3xx 原样回给 JS,JS/ky 默认不跟随 → 浏览页拿到 301 空响应体
+		// 解析出 0 部作品。Go http.Client 默认跟随至多 10 跳;cookie jar
+		// 会在跳间正确携带/保存,Location 改写在最终响应层统一做。
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
 		},
 	}
 	cookieJarMu.Lock()
@@ -613,7 +635,13 @@ func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	outURL := &url.URL{Scheme: "https", Host: target, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), r.Body)
+	// 单次上游总预算(见 upstreamReqBudget):把逐 IP 握手+强制刷新+第二轮
+	// 握手的串行累加封顶,避免 40s+ 的病态长请求吞掉 JS 层 30s 超时后
+	// 只剩一句 timeout;预算耗尽时错误文本含 deadline exceeded,
+	// req.fail 会分类为 stage=timeout,JS 侧也能拿到明确失败。
+	upCtx, upCancel := context.WithTimeout(r.Context(), upstreamReqBudget)
+	defer upCancel()
+	req, err := http.NewRequestWithContext(upCtx, r.Method, outURL.String(), r.Body)
 	if err != nil {
 		http.Error(w, "echproxy: bad request: "+err.Error(), http.StatusBadGateway)
 		return
@@ -1819,13 +1847,29 @@ const cloudflareECHHost = "cloudflare-ech.com"
 // 对 cloudflare-ech.com 与 archiveofourown.org 两个主机名给出的
 // HTTPS ech= 全部一致为下值(无并行双值),解码 71 字节。沙箱出网有
 // 透明代理,此值仅作 DoH 全挂时的最后兜底,实时拉取成功为准。
-const builtinCFECHConfigB64 = "AEX+DQBB4AAgACAbSooytWMoE9pEFJpwpzPMfI+KBw9V1D3nkUmSW7AdXQAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
+// 2027-01-01 晚间(约 10:00Z)再次轮换:03:34Z 值在晚间已失效(真机诊断:
+// 握手回落 cloudflare-ech.com 默认证书被拒)。10:00Z 沙箱复核:cloudflare-dns.com、
+// one.one.one.one、dns.google/resolve、pieqllv9i7/m2b4x7vw98/dz1598pphb 六端点
+// 对两个主机名给出的 ech= 全部一致为下值(TTL 46-300s,无并行双值),解码 71 字节。
+// ECH 公钥轮换频繁(当天多次),此快照仅作 DoH 全挂时的最后兜底;正常路径必须
+// 靠实时拉取(retry_configs/内置默认 DoH)自愈,绝不能依赖快照长期可用。
+const builtinCFECHConfigB64 = "AEX+DQBBAQAgACCDj0xjI6HXPQGheM4ox8mH8kKzqQsFbPF+OutTUxsUYQAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
 
 // builtinDoHHostIPs 是 Cloudflare Gateway DoH 端点域名当前解析的 IP 快照
 // (2026-08-13 实测 pieqllv9i7.cloudflare-gateway.com → 162.159.36.5/20)。
 // 属于 AS13335;部分区域(福建)封禁目标站点 CF 边缘 IP 时 DoH 端点 IP 仍可达。
 // 作为 DoH 端点 IP 自动并入 ECH 候选的兜底(系统 DNS 被污染时仍能用)。
 var builtinDoHHostIPs = []string{"162.159.36.5", "162.159.36.20"}
+
+// defaultDoH 是 Go 代理自带的默认 DoH 端点(逗号分隔,顺序即优先级)。
+// 历史上 DoH 端点只能由 JS 启动参数传入,而安卓业务流量走 OkHttp 工厂直连
+// 本地代理、echKy.js 仅在打开调试/导出页时才被加载,日常使用中 JS 带参启动
+// 根本不发生 → Go 侧 activeDoH 恒为空 → 实时拉取 ECH 配置永远失败、只能用
+// 已轮换失效的内置快照(2027-01-01 晚间真机诊断实锤)。原生启动链改在
+// EchProxyCore 内置同样的默认端点兜底;此处再加一层:Start 收到空 doh 时
+// 用本常量,保证任何入口空参启动的实例也具备拉新能力。JS 显式传入的端点
+// 优先(见 Start 内 effDoh 合并),用户在设置页的自定义值仍生效。
+const defaultDoH = "https://pieqllv9i7.cloudflare-gateway.com/dns-query,https://m2b4x7vw98.cloudflare-gateway.com/dns-query,https://dz1598pphb.cloudflare-gateway.com/dns-query"
 
 // loadECHConfigWithFallbacks returns the ECHConfigList for an AS13335 host,
 // trying in order:
@@ -1881,7 +1925,9 @@ func loadECHConfigWithFallbacks(host, doh string) ([]byte, string) {
 	defer mu.Unlock()
 	if len(fallbackECH) > 0 {
 		b := append([]byte(nil), fallbackECH...)
-		storePublicECHCache(cp, host, b)
+		// 同内置快照口径:静态兜底值不落盘,避免被后续启动当缓存复用;
+		// 只有实时拉取成功的值才配落盘(用户策略:每次打开拉新并存)。
+		noteLog("ech.operator_fallback host=%s bytes=%d note=static fallback used once, NOT cached", host, len(b))
 		return b, "operator fallback"
 	}
 
@@ -1890,8 +1936,11 @@ func loadECHConfigWithFallbacks(host, doh string) ([]byte, string) {
 	// 内置快照保证 AS13335 主机仍能发起 ECH 握手;但公钥会轮换,
 	// 内置值过期后须靠实时拉取/retry_configs 自愈(握手被拒时自动更新),
 	// 绝不能只靠更新内置快照长期维持。
+	// 2027-01-01 用户策略修正:内置快照只许本次试一次,绝不落盘——落盘后
+	// 后续启动会把它当"缓存值"复用,等于把已轮换失效的快照固化 5 小时,
+	// 与"每次打开拉新、超时拉新"直接冲突。实时拉取成功才落盘。
 	if b, err := base64.StdEncoding.DecodeString(builtinCFECHConfigB64); err == nil && len(b) > 0 {
-		storePublicECHCache(cp, host, b)
+		noteLog("ech.builtin_fallback host=%s bytes=%d note=built-in snapshot used once, NOT cached", host, len(b))
 		return b, "built-in cloudflare public key"
 	}
 	return nil, "no ECHConfigList available"
@@ -1962,12 +2011,15 @@ func refreshECHConfigLocked(host string) ([]byte, string) {
 	fb := append([]byte(nil), fallbackECH...)
 	mu.Unlock()
 	if len(fb) > 0 {
-		storePublicECHCache(cp, host, fb)
+		// 静态兜底不落盘(同 loadECHConfigWithFallbacks 第 4 级口径):
+		// 落盘后下次启动会优先命中它当"缓存值",把一次拉新失败固化。
+		noteLog("ech.refresh.static_fallback host=%s source=operator fallback bytes=%d note=NOT cached", host, len(fb))
 		return fb, "operator fallback (forced refresh)"
 	}
 	if b, err := base64.StdEncoding.DecodeString(builtinCFECHConfigB64); err == nil && len(b) > 0 {
 		// 不落盘：内置快照可能已轮换失效，落盘会让 loadECHConfigWithFallbacks
 		// 的磁盘缓存兜底在后续启动时优先于实时拉取命中失效值。
+		noteLog("ech.refresh.static_fallback host=%s source=built-in snapshot bytes=%d note=NOT cached", host, len(b))
 		return b, "built-in cloudflare public key (forced refresh)"
 	}
 	return nil, "no ECHConfigList available after refresh"
