@@ -1906,6 +1906,13 @@ func storePublicECHCache(path, host string, config []byte) {
 // operator/built-in fallbacks are one-shot values and must never be inferred by
 // comparing bytes (a live key may legitimately equal an old snapshot).
 func shouldPersistECHSource(source string) bool {
+	// 静态兜底来源名里也含 "forced refresh"（如 "operator fallback (forced
+	// refresh)"），必须先排除，否则会把一次性兜底值误落盘。
+	if strings.Contains(source, "operator fallback") ||
+		strings.Contains(source, "built-in") ||
+		strings.Contains(source, "disk cache") {
+		return false
+	}
 	return strings.Contains(source, "live fetch") ||
 		strings.Contains(source, "forced refresh") ||
 		strings.Contains(source, "server retry_configs")
