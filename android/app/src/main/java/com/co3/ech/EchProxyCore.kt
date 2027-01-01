@@ -89,15 +89,47 @@ object EchProxyCore {
     }
 
     /**
-     * 幂等启动：已在跑直接复用端口；port=0 时优先复用上次落盘端口（被占用才换新）；
+     * 幂等启动：已在跑且参数未变直接复用端口；已在跑但本次传入的
+     * doh/ipList 与上次启动参数不同（非空且不一致）→ 先停掉 Go 代理、
+     * 清掉可能被失效内置快照污染的落盘 ECH 缓存，再以新参数重启。
+     * port=0 时优先复用上次落盘端口（被占用才换新）；
      * doh/ipList 为空时复用上次成功参数。返回实际端口，失败 0。
+     *
+     * 【2027-01-01 真机根因】MainApplication 在 JS 就绪前以空参
+     * LocalEchProxy.start() 拉起 Go 代理，JS 随后带 DoH 端点调
+     * EchProxyModule.start() 时，旧逻辑见"已在跑"直接返回端口，
+     * 新 DoH 参数被丢弃 → Go 侧 activeDoH 为空 → 实时拉取 ECH 配置
+     * 永远失败、只能用已轮换失效的内置快照 → 握手回落默认证书被拒。
+     * trace 里 boot.proxy_started hasDoh=false 而 JS console 显示
+     * starting proxy (doh=三个网关端点) 即此竞态的直接证据。
      */
     fun ensureStarted(port: Int, doh: String, ipList: String): Int {
         synchronized(lock) {
-            if (runningPort != 0 && isListening(runningPort)) return runningPort
             // 恢复路径：本次没传参就用上次记下的（内存优先，其次落盘）。
             val effDoh = doh.ifEmpty { lastDoh.ifEmpty { savedState().second } }
             val effIps = ipList.ifEmpty { lastIps.ifEmpty { savedState().third } }
+            val configChanged = effDoh != lastDoh || effIps != lastIps
+            if (runningPort != 0 && isListening(runningPort)) {
+                if (!configChanged) {
+                    traceProxy("boot.proxy_reused", runningPort, effDoh, effIps)
+                    return runningPort
+                }
+                // 已在跑但参数变了（典型：MainApplication 空参抢先启动后
+                // JS 带真实 DoH 端点到达）：停掉旧实例并清缓存后重新 Start，
+                // 否则新参数永远进不了 Go，等于没传。
+                Log.i(
+                    TAG,
+                    "ECH proxy config changed (doh: ${lastDoh.isNotEmpty()}->${effDoh.isNotEmpty()}, " +
+                        "ips: ${lastIps.isNotEmpty()}->${effIps.isNotEmpty()}); restarting Go proxy",
+                )
+                runCatching { Echproxy.stop() }
+                runningPort = 0
+                clearEchCache()
+            } else if (configChanged) {
+                // 未在跑但参数与上次不同：上次会话落盘的 ECH 缓存可能已是
+                // 失效内置快照（refresh 失败回写），清掉让实时拉取主导。
+                clearEchCache()
+            }
             var chosen = when {
                 port != 0 -> port
                 savedPort() != 0 && !isListening(savedPort()) -> savedPort()
@@ -142,19 +174,31 @@ object EchProxyCore {
             // 2026-12-31 补 trace：新版此前全仓无 Diagnostics.trace 调用点，
             // 导出只有旧落盘 trace、本会话段恒空。启动成功是还原
             // config/dns/handshake 链的第一环，先落盘再说。
-            runCatching {
-                com.co3.Diagnostics.trace(
-                    "boot.proxy_started",
-                    mapOf(
-                        "port" to chosen,
-                        "hasDoh" to effDoh.isNotEmpty(),
-                        "doh" to effDoh.take(200),
-                        "hasIp" to effIps.isNotEmpty(),
-                        "ips" to effIps.take(200),
-                    ),
-                )
-            }
+            traceProxy("boot.proxy_started", chosen, effDoh, effIps)
             return chosen
+        }
+    }
+
+    /** 删除落盘 ECH 配置缓存（参数变更重启时用，避免失效内置快照被当缓存复用）。 */
+    private fun clearEchCache() {
+        try {
+            appContext?.cacheDir?.let { java.io.File(it, "ech-public-config.json").delete() }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun traceProxy(event: String, port: Int, doh: String, ips: String) {
+        runCatching {
+            com.co3.Diagnostics.trace(
+                event,
+                mapOf(
+                    "port" to port,
+                    "hasDoh" to doh.isNotEmpty(),
+                    "doh" to doh.take(200),
+                    "hasIp" to ips.isNotEmpty(),
+                    "ips" to ips.take(200),
+                ),
+            )
         }
     }
 

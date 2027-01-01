@@ -1812,15 +1812,14 @@ const cloudflareECHHost = "cloudflare-ech.com"
 // dns.google / pieqllv9i7.cloudflare-gateway.com 四端点交叉核对一致
 // (archiveofourown.org 与 cloudflare-ech.com 同值)。注意:沙箱在境外,
 // 电信网络可达性仍需真机复测。
-// 2026-12-31 晚间再更新:白天值(AEX+DQBBBw...)当晚已轮换失效——第三批包
-// 真机诊断 config=built-in forced refresh 后握手回落 cloudflare-ech.com
-// 证书校验失败,与旧快照失效症状一致。晚间沙箱交叉核对:cloudflare-dns.com
-// 给出 AEX+DQBBCAAgACDi... (cloudflare-ech.com 与 archiveofourown.org
-// 自身同值, TTL 数分钟级轮换), one.one.one.one/dns.google/两个网关端点
-// 给出另一并行值 AEX+DQBBTQAgACARDE... —— 两值并存疑似灰度/多配置。
-// 内置只放 cloudflare-dns.com 与目标自身一致的那一份;实时拉取仍以
-// DoH 成功为准,内置只是 DoH 全挂时的最后兜底。
-const builtinCFECHConfigB64 = "AEX+DQBBCAAgACDiab1ed9Ns7/Ip398Qkxt9GXL1/9Ow+AxZBD7EhDqLNwAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
+// 2026-12-31 晚间值(AEX+DQBBCAAgACDi...)在 2027-01-01 真机已证实轮换
+// 失效(握手回落 cloudflare-ech.com 默认证书被拒,见稳定性包诊断)。
+// 2027-01-01 沙箱交叉核对(03:34Z):cloudflare-dns.com、one.one.one.one、
+// dns.google/resolve、pieqllv9i7/m2b4x7vw98/dz1598pphb 三个网关端点,
+// 对 cloudflare-ech.com 与 archiveofourown.org 两个主机名给出的
+// HTTPS ech= 全部一致为下值(无并行双值),解码 71 字节。沙箱出网有
+// 透明代理,此值仅作 DoH 全挂时的最后兜底,实时拉取成功为准。
+const builtinCFECHConfigB64 = "AEX+DQBB4AAgACAbSooytWMoE9pEFJpwpzPMfI+KBw9V1D3nkUmSW7AdXQAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
 
 // builtinDoHHostIPs 是 Cloudflare Gateway DoH 端点域名当前解析的 IP 快照
 // (2026-08-13 实测 pieqllv9i7.cloudflare-gateway.com → 162.159.36.5/20)。
@@ -1932,16 +1931,33 @@ func refreshECHConfigLocked(host string) ([]byte, string) {
 	cachePathMu.RLock()
 	cp := cachePath
 	cachePathMu.RUnlock()
-	if doh != "" {
+	// 2027-01-01 修复：旧逻辑在 DoH 拉取全部失败时回落内置快照并
+	// storePublicECHCache 落盘——内置快照本身可能已被轮换失效，
+	// 落盘后 5h 内 loadECHConfigWithFallbacks 的"落盘缓存兜底"会先于
+	// 实时拉取失败后的兜底被命中、且每次启动都把失效值当缓存复用，
+	// 等于把一次失败固化 5 小时。现在：强制刷新失败只返回内置值
+	// 供本次握手试一次（source 明确标注 built-in fallback），不落盘；
+	// 并打 doh.query.failed 日志（旧代码 fetchECHViaDoH 失败静默吞掉，
+	// 真机上连"no DoH endpoint configured"都看不到来源）。
+	fetched := false
+	if strings.TrimSpace(doh) == "" {
+		noteLog("ech.refresh.failed host=%s err=no DoH endpoint configured (activeDoH empty)", host)
+	} else {
 		if b, err := fetchECHViaDoH(cloudflareECHHost, doh); err == nil && len(b) > 0 {
 			storePublicECHCache(cp, host, b)
 			return b, "cloudflare-ech.com (forced refresh)"
+		} else {
+			noteLog("ech.refresh.live_fetch_failed host=%s via=cloudflare-ech.com err=%v", host, err)
 		}
 		if b, err := fetchECHViaDoH(host, doh); err == nil && len(b) > 0 {
 			storePublicECHCache(cp, host, b)
 			return b, "target HTTPS ech= (forced refresh)"
+		} else {
+			noteLog("ech.refresh.live_fetch_failed host=%s via=target err=%v", host, err)
 		}
+		fetched = true
 	}
+	_ = fetched
 	mu.Lock()
 	fb := append([]byte(nil), fallbackECH...)
 	mu.Unlock()
@@ -1950,7 +1966,8 @@ func refreshECHConfigLocked(host string) ([]byte, string) {
 		return fb, "operator fallback (forced refresh)"
 	}
 	if b, err := base64.StdEncoding.DecodeString(builtinCFECHConfigB64); err == nil && len(b) > 0 {
-		storePublicECHCache(cp, host, b)
+		// 不落盘：内置快照可能已轮换失效，落盘会让 loadECHConfigWithFallbacks
+		// 的磁盘缓存兜底在后续启动时优先于实时拉取命中失效值。
 		return b, "built-in cloudflare public key (forced refresh)"
 	}
 	return nil, "no ECHConfigList available after refresh"

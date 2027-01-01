@@ -29,11 +29,37 @@ func TestBuiltinSnapshotCurrent(t *testing.T) {
 	if err != nil || len(b) == 0 {
 		t.Fatalf("builtin decode: %v len=%d", err, len(b))
 	}
-	// 2026-12-31 晚间 live 值（与 cloudflare-dns.com 及 archiveofourown.org
-	// 自身 HTTPS ech= 一致）；白天值 AEX+DQBBBw... 当晚已轮换失效。
-	want := "AEX+DQBBCAAgACDiab1ed9Ns7/Ip398Qkxt9GXL1/9Ow+AxZBD7EhDqLNwAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
+	// 2027-01-01 live 值：cloudflare-dns.com / one.one.one.one /
+	// dns.google / 三个 cloudflare-gateway 端点对 cloudflare-ech.com 与
+	// archiveofourown.org 给出的 ech= 全部一致；2026-12-31 晚间值
+	// AEX+DQBBCAAgACDi... 已于 2027-01-01 真机证实轮换失效。
+	want := "AEX+DQBB4AAgACAbSooytWMoE9pEFJpwpzPMfI+KBw9V1D3nkUmSW7AdXQAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
 	if builtinCFECHConfigB64 != want {
 		t.Errorf("builtin snapshot outdated, got %s", builtinCFECHConfigB64)
+	}
+}
+
+// 强制刷新在无 DoH 端点时必须走内置兜底且不得落盘——旧逻辑把已轮换失效的
+// 内置快照写进 5h 磁盘缓存，后续启动 loadECHConfigWithFallbacks 会优先
+// 命中该失效值（2027-01-01 真机根因之一）。
+func TestRefreshNoDoHUsesBuiltinWithoutCaching(t *testing.T) {
+	dir := t.TempDir()
+	cp := dir + "/ech.json"
+	hostsMu.Lock()
+	activeDoH = ""
+	hostsMu.Unlock()
+	cachePathMu.Lock()
+	cachePath = cp
+	cachePathMu.Unlock()
+	b, src := refreshECHConfigLocked("archiveofourown.org")
+	if len(b) == 0 {
+		t.Fatalf("expected builtin fallback, got source=%q", src)
+	}
+	if !contains(src, "built-in") {
+		t.Fatalf("source should be builtin fallback, got %q", src)
+	}
+	if _, ok := loadPublicECHCache(cp, "archiveofourown.org"); ok {
+		t.Fatal("builtin fallback must not be persisted to disk cache")
 	}
 }
 func TestHostDialProtectedFailClosed(t *testing.T) {
