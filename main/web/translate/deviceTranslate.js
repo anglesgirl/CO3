@@ -132,8 +132,27 @@ export function looksBrokenZh(zh, src) {
   }
   if (bad / t.length > 0.12) return true;
 
-  // ② 原文不是中文、译文里也没有任何中文 → 模型没在翻译
-  if (!CJK.test(t) && !CJK.test(String(src || ''))) {
+  // ② 原文残留（中越/中英交错）：译文里混着大段原文没翻出来。
+  //    真机截图（be60957，越南语作品）：译文段是「中文片段插进越南语单词中间」+
+  //    越语声调字符被切成 †/◆ 的乱码，同一句中越混排。旧规则 ② 只在「译文零中文」
+  //    时才数词数 —— 混排译文含少量中文（截图第2段 11 个汉字 / 92 个拉丁词）就整段放行。
+  //    这里改按「拉丁词残留量」判：正常中文译文合法保留的外来词（USB/VIP/iPhone/
+  //    人名 Nam/Huy）只有个位数；原文残留是几十个词。阈值取词数>=8 或 词数/汉字>0.35，
+  //    并辅以越语声调字母计数（中文译文几乎不会合法出现带声调的拉丁字母）。
+  const srcStr = String(src || '');
+  const srcHasCjk = CJK.test(srcStr);
+  if (!srcHasCjk) {
+    const latinWords = t.match(/[A-Za-zÀ-ỹ]+/g) || [];
+    const cjkCount = (t.match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g) || []).length;
+    const toneHits = (t.match(/[àáâãèéêìíòóôõùúýăđĩũơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/gi) || []).length;
+    if (latinWords.length >= 8) return true;
+    if (cjkCount > 0 && latinWords.length >= 4 && latinWords.length / cjkCount > 0.35) return true;
+    if (toneHits >= 3) return true;
+    // †◆■ 等几何/标记符号：正常中文叙事不用，截图损坏译文里成对出现（m††Ư、s††◆ờng）
+    if (/[†◆■□▲►◄▼●○◇★☆※]/.test(t)) return true;
+  }
+  // ②b 原文不是中文、译文里也没有任何中文 → 模型没在翻译（保留旧规则兜底）
+  if (!CJK.test(t) && !srcHasCjk) {
     if (t.split(/\s+/).filter(Boolean).length > 12) return true;
   }
 

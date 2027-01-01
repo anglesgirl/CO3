@@ -4,6 +4,7 @@
  */
 import { translateTexts } from './freeTranslation';
 import { getTranslateEngine } from './settings';
+import { looksBrokenZh } from './deviceTranslate';
 
 // 本机推理超时兜底（仅防真死锁；正常慢不误杀）。超时即降级在线机翻。
 const DEVICE_TIMEOUT_MS = 120000;
@@ -65,10 +66,32 @@ export function splitParagraphs(chapterHtml) {
 }
 
 /**
+ * 粗略语言识别（供在线引擎选 fromLang）：统计前几段里的越语声调字母与中文字符。
+ * 旧逻辑把 fromLang 写死 en：对越南语原文按英文送译，在线引擎会原样回吐大半原文
+ * （MyMemory/谷歌 en->zh 对越语基本不翻），是截图中越混排的另一条来源。
+ * 这里只做三选一：越语声调明显 -> vi；已有中文 -> zh-CN；其余 -> en（保持原行为）。
+ */
+export function detectSourceLang(texts) {
+  const sample = (Array.isArray(texts) ? texts.join('\n') : String(texts || '')).slice(0, 4000);
+  if (!sample) return 'en';
+  const cjk = (sample.match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g) || []).length;
+  const tone = (sample.match(/[àáâãèéêìíòóôõùúýăđĩũơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/gi) || []).length;
+  if (tone >= 5) return 'vi';
+  if (cjk >= 20 && cjk > tone * 2) return 'zh-CN';
+  return 'en';
+}
+
+/** 在线结果也过质量门禁：坏段（原文残留/乱码）置空，调用方按失败处理而非上屏。 */
+function sanitizeOnline(texts, zhList) {
+  return (zhList || []).map((zh, i) => (looksBrokenZh(zh, texts[i]) ? '' : zh));
+}
+
+/**
  * 文本数组翻译（供简介/标题/章节名复用同一引擎路由）。
  * 返回译文数组，与输入一一对应；本机失败自动降级在线。
+ * 在线分支不再把 fromLang 写死 en：先识别源语言（越语走 vi），结果再过 looksBrokenZh。
  */
-export async function translateTextsSmart(texts, fromLang = 'en', toLang = 'zh-CN') {
+export async function translateTextsSmart(texts, fromLang, toLang = 'zh-CN') {
   if (texts.length === 0) return [];
   try {
     if ((await getTranslateEngine()) === 'device') {
@@ -78,7 +101,8 @@ export async function translateTextsSmart(texts, fromLang = 'en', toLang = 'zh-C
   } catch (e) {
     console.log(`本机翻译失败，切在线：${e.message}`);
   }
-  return translateTexts(texts, fromLang, toLang);
+  const from = fromLang || detectSourceLang(texts);
+  return sanitizeOnline(texts, await translateTexts(texts, from, toLang));
 }
 
 /**
@@ -88,7 +112,7 @@ export async function translateTextsSmart(texts, fromLang = 'en', toLang = 'zh-C
 export async function buildBilingualHtml(
   chapterHtml,
   mode = 'bilingual',
-  fromLang = 'en',
+  fromLang,
   toLang = 'zh-CN',
   onProgress = null,
 ) {
@@ -113,7 +137,8 @@ export async function buildBilingualHtml(
     }
   }
   if (!translations) {
-    translations = await translateTexts(texts, fromLang, toLang);
+    const from = fromLang || detectSourceLang(texts);
+    translations = sanitizeOnline(texts, await translateTexts(texts, from, toLang));
     if (onProgress) onProgress(paras.length, paras.length);
   }
   return paras
