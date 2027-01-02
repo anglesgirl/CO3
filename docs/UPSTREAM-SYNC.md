@@ -166,6 +166,22 @@
       失败），请点重试」，保持 fail-closed 不回退 WebView。同步上游
       时注意 `ServeHTTP` 的 403 段与 `newReq` 工厂不可被上游覆盖；
       DoH IP 优先、优选 fallback 殿后的候选顺序保持不变。
+    - 优选种子改回 wto.org（2027-01-02 用户纠正，1188235 之后）：
+      `ech/echproxy/preferred.go` 删除全 AS13335 随机采样
+      （`sampleAcrossSubnets`/`randomIPInNet`）与官方段采样
+      （`sampleFromOfficialSubnet`）；新增 `wtoSeedHost=wto.org`、
+      `resolveWtoSeedIPs`（经现有 DoH 链路解析 A/AAAA，只采用
+      AS13335 的 IPv4，AAAA 仅记录）、`sampleFromSeedSubnets`
+      （只在种子自身 /24 内采样，禁止跨段）；`optimizeFastIPs`
+      签名改 `(cachePath, doh)`，种子解析失败直接返回空（只用官方
+      IP，绝不回退全段随机）。缓存改名 `ipscan-wto-v2.json` 且
+      `ipCache` 新增 `Seed` 字段核对版本（`ipCacheSeedVersion=
+      wto-v2`），旧 `ipscan.json`（含 108.162.192.92 那批）永不被读。
+      调用点：`Start` 传入参 `doh`（activeDoH 尚未赋值）、拨号失败
+      重扫传 `activeDoH`；候选顺序不变（官方解析 IP 优先、wto.org
+      优选殿后）。日志统一带 `seed=wto.org` 与种子/优选 IP。
+      2027-01-02 实测 wto.org = 172.64.146.66 / 104.18.41.190
+      （AAAA 2a06:98c1:310b::ac40:9242 等）。
     - Firebase：`package.json` `@react-native-firebase/app|analytics`、
       `android/build.gradle` google-services classpath、
       `android/app/build.gradle` apply 插件、`google-services.json`

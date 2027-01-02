@@ -3,8 +3,12 @@ package echproxy
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"math/rand"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -298,34 +302,76 @@ func TestDialCandidatesNoSystemDNS(t *testing.T) {
 }
 
 func TestIsEdgeRestricted(t *testing.T) {
-if !isEdgeRestricted("<title>Edge IP Restricted | archiveofourown.org | Cloudflare</title>") {
-t.Fatal("Edge IP Restricted title must be detected")
-}
-if isEdgeRestricted("<title>Just a moment...</title>") {
-t.Fatal("challenge page must not be classified as edge restricted")
-}
-if isEdgeRestricted("") {
-t.Fatal("empty body must not be edge restricted")
-}
+	if !isEdgeRestricted("<title>Edge IP Restricted | archiveofourown.org | Cloudflare</title>") {
+		t.Fatal("Edge IP Restricted title must be detected")
+	}
+	if isEdgeRestricted("<title>Just a moment...</title>") {
+		t.Fatal("challenge page must not be classified as edge restricted")
+	}
+	if isEdgeRestricted("") {
+		t.Fatal("empty body must not be edge restricted")
+	}
 }
 
 func TestFilterBlocked(t *testing.T) {
-hc := &hostConf{}
-cands := []string{"1.1.1.1:443", "2.2.2.2:443", "3.3.3.3:443"}
-hc.blockEdgeIP("2.2.2.2:443")
-got := hc.filterBlocked(cands)
-if len(got) != 2 || got[0] != "1.1.1.1:443" || got[1] != "3.3.3.3:443" {
-t.Fatalf("blocked IP must be skipped, got %v", got)
+	hc := &hostConf{}
+	cands := []string{"1.1.1.1:443", "2.2.2.2:443", "3.3.3.3:443"}
+	hc.blockEdgeIP("2.2.2.2:443")
+	got := hc.filterBlocked(cands)
+	if len(got) != 2 || got[0] != "1.1.1.1:443" || got[1] != "3.3.3.3:443" {
+		t.Fatalf("blocked IP must be skipped, got %v", got)
+	}
+	// 全部冷却时 fail-open：只保留最早到期的一个，绝不断网。
+	hc.blockEdgeIP("1.1.1.1:443")
+	hc.blockEdgeIP("3.3.3.3:443")
+	got = hc.filterBlocked(cands)
+	if len(got) != 1 {
+		t.Fatalf("all blocked must keep exactly one candidate, got %v", got)
+	}
+	// 单候选原样返回（冷却也不能把唯一线路删光）。
+	if got := hc.filterBlocked([]string{"2.2.2.2:443"}); len(got) != 1 {
+		t.Fatalf("single candidate must pass through, got %v", got)
+	}
 }
-// 全部冷却时 fail-open：只保留最早到期的一个，绝不断网。
-hc.blockEdgeIP("1.1.1.1:443")
-hc.blockEdgeIP("3.3.3.3:443")
-got = hc.filterBlocked(cands)
-if len(got) != 1 {
-t.Fatalf("all blocked must keep exactly one candidate, got %v", got)
+
+func TestSampleFromSeedSubnetsStaysInSeedSlash24(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	seeds := []string{"172.64.146.66", "104.18.41.190"}
+	got := sampleFromSeedSubnets(seeds, 100, rng)
+	if len(got) == 0 {
+		t.Fatal("seed sampling must produce candidates")
+	}
+	for _, ip := range got {
+		p := net.ParseIP(ip)
+		if p == nil || p.To4() == nil {
+			t.Fatalf("candidate %s not IPv4", ip)
+		}
+		v4 := p.To4()
+		inSeed := (v4[0] == 172 && v4[1] == 64 && v4[2] == 146) || (v4[0] == 104 && v4[1] == 18 && v4[2] == 41)
+		if !inSeed {
+			t.Fatalf("candidate %s escaped seed /24 (full-AS random sampling regression)", ip)
+		}
+		if v4[3] == 0 || v4[3] == 255 {
+			t.Fatalf("candidate %s is network/broadcast address", ip)
+		}
+	}
 }
-// 单候选原样返回（冷却也不能把唯一线路删光）。
-if got := hc.filterBlocked([]string{"2.2.2.2:443"}); len(got) != 1 {
-t.Fatalf("single candidate must pass through, got %v", got)
-}
+
+func TestIPCacheSeedVersionInvalidatesOldCache(t *testing.T) {
+	dir := t.TempDir()
+	// 旧格式缓存（无 seed 字段）写在新路径也不得被接受。
+	p := ipCachePath(dir)
+	b, _ := json.Marshal(map[string]any{"ips": []string{"108.162.192.92"}, "ts": time.Now().Unix()})
+	os.WriteFile(p, b, 0o644)
+	if got := readIPCache(dir); len(got) != 0 {
+		t.Fatalf("legacy cache without seed must be rejected, got %v", got)
+	}
+	// 新格式写入后可读回，且旧 ipscan.json 文件名不被使用。
+	writeIPCache(dir, []string{"172.64.146.10"})
+	if got := readIPCache(dir); len(got) != 1 || got[0] != "172.64.146.10" {
+		t.Fatalf("seeded cache round trip failed: %v", got)
+	}
+	if filepath.Base(ipCachePath(dir)) == "ipscan.json" {
+		t.Fatal("cache filename must carry seed version so legacy ipscan.json is never read")
+	}
 }

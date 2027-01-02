@@ -610,11 +610,13 @@ func Start(listen, target, echB64, doh, ipList, cpArg string, insecure bool) err
 	// 优选 IP 前置后 403 复现，而 00:52/01:26 用远程配置官方 IP 一直
 	// 200 —— CF 风控信誉机制盯上大众优选段 IP（自选 IP 被标记的几率
 	// 远高于官方解析 IP）。候选顺序：官方解析 IP 优先，优选 IP 殿后。
+	// 2027-01-02 纠正：优选种子改回用户原方案 wto.org（经 DoH 解析、
+	// AS13335 才采用、只在种子 /24 内采样），禁止全 AS13335 随机采样
+	// （108.162.192.92 受限 IP 即全段随机命中专用段所致）。顺序不变：
+	// 官方解析 IP 优先，wto.org 优选 IP 殿后。此时 activeDoH 尚未赋值
+	// （在下方），故把入参 doh 直接传给优选（空则 defaultDoH 兜底）。
 	fastStart := time.Now()
-	mu.Lock()
-	officialIPs := append([]string(nil), customIPs...)
-	mu.Unlock()
-	fastIPs := optimizeFastIPs(cpArg, officialIPs)
+	fastIPs := optimizeFastIPs(cpArg, doh)
 	if len(fastIPs) > 0 {
 		mu.Lock()
 		seen := make(map[string]bool, len(customIPs)+len(fastIPs))
@@ -626,7 +628,7 @@ func Start(listen, target, echB64, doh, ipList, cpArg string, insecure bool) err
 				fresh = append(fresh, ip)
 			}
 		}
-		// 2) 优选 IP 殿后 —— 官方 IP 失败（被墙/超时）时兜底
+		// 2) wto.org 优选 IP 殿后 —— 官方 IP 失败（被墙/超时）时兜底
 		for _, ip := range fastIPs {
 			if !seen[ip] && isCloudflareAS13335(ip) {
 				seen[ip] = true
@@ -635,10 +637,10 @@ func Start(listen, target, echB64, doh, ipList, cpArg string, insecure bool) err
 		}
 		customIPs = fresh
 		mu.Unlock()
-		setDNSInfo("preferred IP scan: %d fallback edge IPs appended: %v (took %v)", len(fastIPs), fastIPs, time.Since(fastStart))
-		noteLog("preferred IP scan done in %v: %v", time.Since(fastStart), fastIPs)
+		setDNSInfo("preferred IP scan seed=wto.org: %d fallback edge IPs appended: %v (took %v)", len(fastIPs), fastIPs, time.Since(fastStart))
+		noteLog("preferred IP scan done in %v seed=wto.org: %v", time.Since(fastStart), fastIPs)
 	} else {
-		noteLog("preferred IP scan: none (took %v)", time.Since(fastStart))
+		noteLog("preferred IP scan: none seed=wto.org (took %v)", time.Since(fastStart))
 	}
 
 	// Remember the settings so every requested host can be resolved the same way.
@@ -1391,11 +1393,11 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 				cachePathMu.RLock()
 				cp := cachePath
 				cachePathMu.RUnlock()
-				mu.Lock()
-				officialIPs := append([]string(nil), customIPs...)
-				mu.Unlock()
+				hostsMu.Lock()
+				dohNow := activeDoH
+				hostsMu.Unlock()
 				clearIPCache(cp)
-				ips := optimizeFastIPs(cp, officialIPs)
+				ips := optimizeFastIPs(cp, dohNow)
 				if len(ips) > 0 {
 					mu.Lock()
 					seen := make(map[string]bool, len(customIPs)+len(ips))
@@ -1415,7 +1417,7 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 					}
 					customIPs = fresh
 					mu.Unlock()
-					noteLog("re-scan after dial failure: %v", ips)
+					noteLog("re-scan after dial failure seed=wto.org: %v", ips)
 				} else {
 					noteLog("re-scan after dial failure: no reachable IP")
 				}
