@@ -602,6 +602,7 @@ const ChapterInfoScreen = ({ route }) => {
       const strip = s =>
         String(s || '')
           .replace(/<br\s*\/?>/gi, '\n')
+          .replace(/<\/p\s*>/gi, '\n')
           .replace(/<[^>]+>/g, '')
           .replace(/&nbsp;/g, ' ')
           .trim();
@@ -615,20 +616,81 @@ const ChapterInfoScreen = ({ route }) => {
         }
       };
       push('title', 'title', workData.title);
-      push('desc', 'desc', workData.description);
+      // 简介按段拆开送译（与阅读页 splitParagraphs 同一分段思路）：整段长简介
+      // 一次送译时，本机模型容易截断、且截断比例门禁会把整段判坏丢弃，
+      // 表现为"标题译了、简介全是原文"。逐段送译后单段失败只丢该段，
+      // 其余段照常上屏；段落边界与原文一致，拼回即恢复原排版。
+      // 注意 strip() 会把 </p> 直接删掉，所以段界只剩换行——AO3 简介的
+      // 段落边界就是换行；但有些简介是一整段无换行长文，此时再按句末
+      // 标点切句（保持标点归属前句），拼回时同段句译文用空格连接。
+      const descParas = [];
+      strip(workData.description)
+        .split(/\n+/)
+        .map(s => s.trim())
+        .filter(Boolean)
+        .forEach(para => {
+          if (para.length <= 400) {
+            descParas.push(para);
+          } else {
+            // 按句切：句末标点（. ! ? 等）归入当前句，下一句从其后开始；
+            // 切分后相邻短句再合并到 ~200 字以上，避免碎片化送译。
+            const sentences = para.match(/[^.!?]+[.!?]+["'”’)]*\s*|\S[\s\S]*$/g) || [para];
+            let buf = '';
+            sentences.forEach(sent => {
+              const s = sent.trim();
+              if (!s) return;
+              if (buf && buf.length + 1 + s.length > 200) {
+                descParas.push(buf);
+                buf = s;
+              } else {
+                buf = buf ? `${buf} ${s}` : s;
+              }
+            });
+            if (buf) descParas.push(buf);
+          }
+        });
+      descParas.forEach(p => push('descPara', 'desc', p));
       (workData.chapters || []).forEach(c => push('chapter', String(c.id), c.name));
       if (items.length === 0) return;
       setTranslatingMeta(true);
-      const out = await translateTextsSmart(items);
+      let out;
+      try {
+        out = await translateTextsSmart(items);
+      } catch (e) {
+        // 整体抛错（引擎全灭）也要给明确提示，不能只在控制台留一行日志、
+        // 界面上假装翻译完成。
+        console.log(`简介翻译失败，显示原文：${e.message}`);
+        showToast(t('screen_work_translate_meta_failed'));
+        return;
+      }
       const meta = { chapterNames: {} };
+      let okCount = 0;
+      let failCount = 0;
+      const descOut = [];
       map.forEach((m, i) => {
-        if (m.kind === 'title') meta.title = out[i];
-        else if (m.kind === 'desc') {
-          meta.description = out[i];
-          meta.descriptionHTML = `<p>${out[i].replace(/\n/g, '</p><p>')}</p>`;
-        } else meta.chapterNames[m.key] = out[i];
+        const zh = out[i] || '';
+        if (zh) okCount += 1;
+        else failCount += 1;
+        if (m.kind === 'title') meta.title = zh;
+        else if (m.kind === 'descPara') descOut.push(zh);
+        else meta.chapterNames[m.key] = zh;
       });
+      // 简介逐段拼回；某段失败时该段留空（不显示），其余段正常显示。
+      // 一段都没译出来时简介保持原文（渲染层 description 回落原文），
+      // 并明确提示失败，不假装完成。
+      if (descOut.some(zh => zh)) {
+        meta.description = descOut.filter(Boolean).join('\n\n');
+        meta.descriptionHTML = descOut
+          .filter(Boolean)
+          .map(zh => `<p>${zh}</p>`)
+          .join('');
+      }
       setMetaZh(meta);
+      if (okCount === 0) {
+        showToast(t('screen_work_translate_meta_failed'));
+      } else if (failCount > 0) {
+        showToast(t('screen_work_translate_meta_partial'), 'success');
+      }
     } catch (e) {
       console.log(`简介翻译失败，显示原文：${e.message}`);
     } finally {

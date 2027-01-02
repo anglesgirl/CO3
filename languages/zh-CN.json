@@ -659,5 +659,7 @@
   "screen_preferences_translate_testing": "测试中（首次加载模型较慢）…",
   "screen_work_loading_chapter": "正在加载章节",
   "screen_work_translating_meta": "简介翻译中…",
+  "screen_work_translate_meta_failed": "翻译失败，已显示原文，请稍后再试",
+  "screen_work_translate_meta_partial": "部分内容翻译失败，已显示可译部分",
   "screen_about_blog": "作者博客"
 }
