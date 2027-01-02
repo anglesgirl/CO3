@@ -653,12 +653,47 @@ const ChapterInfoScreen = ({ route }) => {
       (workData.chapters || []).forEach(c => push('chapter', String(c.id), c.name));
       if (items.length === 0) return;
       setTranslatingMeta(true);
+      // 逐项上屏：某段翻好即先显示该段（标题/简介在前、章节名在后），
+      // 不必等全部章节名翻完才出标题和简介（此前整表 await 后才 setMetaZh，
+      // 章节名占大头拖住首屏，等太久的体感主要来自这里）。函数式更新避免
+      // 回调闭包里的旧 meta 互相覆盖；最终结果仍由下方整表组装覆盖，
+      // ok/fail 计数与失败/部分失败提示语义保持 ff1029e 原样。
+      const descZhByItemIdx = {};
+      const applyItem = (i, zh) => {
+        const m = map[i];
+        if (!m) return;
+        if (m.kind === 'descPara') descZhByItemIdx[i] = zh || '';
+        setMetaZh(prev => {
+          const next = {
+            ...(prev || {}),
+            chapterNames: { ...((prev || {}).chapterNames || {}) },
+          };
+          if (m.kind === 'title') {
+            next.title = zh || undefined;
+          } else if (m.kind === 'descPara') {
+            const descOutNow = map
+              .map((mm, mi) => (mm.kind === 'descPara' ? descZhByItemIdx[mi] || '' : null))
+              .filter(v => v !== null);
+            if (descOutNow.some(v => v)) {
+              const filled = descOutNow.filter(Boolean);
+              next.description = filled.join('\n\n');
+              next.descriptionHTML = filled.map(z => `<p>${z}</p>`).join('');
+            }
+          } else {
+            next.chapterNames[m.key] = zh || '';
+          }
+          return next;
+        });
+      };
       let out;
       try {
-        out = await translateTextsSmart(items);
+        out = await translateTextsSmart(items, undefined, 'zh-CN', applyItem);
       } catch (e) {
         // 整体抛错（引擎全灭）也要给明确提示，不能只在控制台留一行日志、
         // 界面上假装翻译完成。
+        // 流式上屏的预览一并清掉：整批失败按 ff1029e 语义不留任何译文，
+        // 只弹失败提示，避免"提示失败却留着半截译文"的矛盾状态。
+        setMetaZh(null);
         console.log(`简介翻译失败，显示原文：${e.message}`);
         showToast(t('screen_work_translate_meta_failed'));
         return;

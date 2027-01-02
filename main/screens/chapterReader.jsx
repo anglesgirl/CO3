@@ -720,34 +720,45 @@ const ChapterReader = ({
         }
       } else {
         const { translateTextsSmart } = require('../web/translate/bilingual');
-        const BATCH = 6;
-        for (let s0 = 0; s0 < texts.length; s0 += BATCH) {
-          if (!alive()) break;
-          const tchunk = texts.slice(s0, s0 + BATCH);
-          const ichunk = idxs.slice(s0, s0 + BATCH);
-          let zh = null;
-          try {
-            zh = await translateTextsSmart(tchunk);
-          } catch (e) {
-            zh = null;
-          }
-          if (zh && zh.length === tchunk.length) {
-            const js = tchunk
-              .map((_, j) =>
-                String(zh[j] || '').trim()
-                  ? updateTransJs(ichunk[j], zh[j], false)
-                  : removeTransJs(ichunk[j]),
-              )
-              .join('\n');
-            webViewRef.current.injectJavaScript(`${js}\ntrue;`);
+        // 在线逐段写入：去掉「每批 6 段等整批最慢段才写」的干等——某段翻好
+        // 立刻写 DOM（updateTransJs），失败段立即收占位（removeTransJs）并
+        // 计数；整批抛错时已写入的段保留、其余段收占位后按原失败计数收尾。
+        // 引擎侧仍是微软批量整批/逐段并发 3（网络引擎可安全并发），
+        // 本地 device 分支串行单跑道不走这里、原样不动。
+        const settled = new Set();
+        const onOnlineItem = (i, zh) => {
+          if (!alive() || settled.has(i)) return;
+          settled.add(i);
+          const domIdx = idxs[i];
+          if (domIdx == null) return;
+          if (String(zh || '').trim()) {
+            webViewRef.current.injectJavaScript(
+              `${updateTransJs(domIdx, zh, false)}\ntrue;`,
+            );
           } else {
-            failed += tchunk.length;
-            ichunk.forEach((di) => {
-              webViewRef.current.injectJavaScript(`${removeTransJs(di)}\ntrue;`);
-            });
+            failed += 1;
+            webViewRef.current.injectJavaScript(`${removeTransJs(domIdx)}\ntrue;`);
           }
-          doneN += tchunk.length;
+          doneN += 1;
           setTranslateProgress({ done: doneN, total: texts.length });
+        };
+        try {
+          await translateTextsSmart(texts, undefined, 'zh-CN', onOnlineItem);
+        } catch (e) {
+          // 整批抛错（全引擎失败）：未定稿段落一律收占位、计失败；
+          // 已定稿段落（含已上屏译文）保留，不回滚成空白。
+          if (alive()) {
+            texts.forEach((_, i) => {
+              if (settled.has(i)) return;
+              settled.add(i);
+              failed += 1;
+              doneN += 1;
+              webViewRef.current.injectJavaScript(
+                `${removeTransJs(idxs[i])}\ntrue;`,
+              );
+            });
+            setTranslateProgress({ done: doneN, total: texts.length });
+          }
         }
       }
 

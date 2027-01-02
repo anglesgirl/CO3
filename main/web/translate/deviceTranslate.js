@@ -224,8 +224,11 @@ async function translateOneVerified(Hymt, text, alive) {
 /**
  * 本机批量翻译（段落数组→译文数组）。
  * onProgress(done,total) 每段完成回调；坏段经重试仍不可信则留空（不显示垃圾）。
+ * onItem(index, zh)：可选，某段定稿（成功或留空）时立即回调，供调用方逐段
+ * 上屏（详情页标题/简介先出、章节名随后补）；回调抛错被吞，不影响主流程。
+ * 注意本机是单跑道串行：onItem 只是提前通知已完成段，不改变串行与重试语义。
  */
-export async function translateDevice(texts, onProgress) {
+export async function translateDevice(texts, onProgress, onItem) {
   await ensureInit();
   const { Hymt } = NativeModules;
   const my = await takeTranslationTurn();
@@ -233,6 +236,12 @@ export async function translateDevice(texts, onProgress) {
   const total = texts.length;
   const out = new Array(total).fill('');
   let done = 0;
+  const emit = (i, zh) => {
+    if (!onItem) return;
+    try {
+      onItem(i, zh);
+    } catch {}
+  };
   const tick = () => {
     done += 1;
     if (onProgress) onProgress(done, total);
@@ -251,6 +260,7 @@ export async function translateDevice(texts, onProgress) {
         txt.push(t);
       } else {
         out[i + k] = '';
+        emit(i + k, '');
         tick();
       }
     }
@@ -282,6 +292,7 @@ export async function translateDevice(texts, onProgress) {
         }
         out[idx[k]] = await translateOneVerified(Hymt, src, alive);
       }
+      emit(idx[k], out[idx[k]]);
       tick();
     }
   }

@@ -53,14 +53,39 @@ export async function translateText(text, fromLang = 'en', toLang = 'zh-CN') {
   throw lastError || new Error('全部翻译引擎失败');
 }
 
-/** 多段翻译：微软走批量，其他并发 3 路，每段独立降级 */
-export async function translateTexts(texts, fromLang = 'en', toLang = 'zh-CN') {
+/**
+ * 多段翻译：微软走批量，其他并发 3 路，每段独立降级。
+ * onItem(index, zh)：可选，某段译好（或最终失败抛错前放弃）时立即回调，
+ * 让调用方逐段上屏，不必等整批最慢的一段——这是详情页/阅读页
+ * “等太久”的主要体感来源之一。回调抛错被吞掉，绝不拖垮翻译主链路。
+ * 批量成功时按顺序逐个回调；逐段失败的段落以空串回调（与返回值一致）。
+ */
+export async function translateTexts(texts, fromLang = 'en', toLang = 'zh-CN', onItem = null) {
   if (texts.length === 0) return [];
+  const emit = (i, zh) => {
+    if (!onItem) return;
+    try {
+      onItem(i, zh);
+    } catch {}
+  };
   // 先试微软批量，一次搞定
   try {
-    return await translateMicrosoftBatch(texts, fromLang, toLang);
+    const batch = await translateMicrosoftBatch(texts, fromLang, toLang);
+    batch.forEach((zh, i) => emit(i, zh));
+    return batch;
   } catch (e) {
     console.log(`微软批量失败，切逐段降级：${e.message}`);
   }
-  return withConcurrency(texts, 3, t => translateText(t, fromLang, toLang));
+  return withConcurrency(texts, 3, async (t, i) => {
+    try {
+      const zh = await translateText(t, fromLang, toLang);
+      emit(i, zh);
+      return zh;
+    } catch (e) {
+      // 单段全引擎失败：回调空串让调用方立刻收起该段占位，不必等整批；
+      // 同时把异常原样抛给 Promise.all（与原行为一致，整批以失败收尾）。
+      emit(i, '');
+      throw e;
+    }
+  });
 }

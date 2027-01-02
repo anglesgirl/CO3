@@ -137,6 +137,16 @@
       六件套；`chapterReader.jsx` 翻译按钮/双语注入、
       `workScreen.jsx` 标题/简介/章节名翻译接线、`Preferences` 翻译区。
       翻译为插入式移植，保留 RC2 结构与第一批 ECH 内链/图片改动。
+    - 翻译提速（2027-01-02，ff1029e 之后）：`main/web/translate/translateCache.js`
+      新增结果缓存（AsyncStorage `co3_translate_cache_v1`，上限 500 条，
+      命中仍过 `looksBrokenZh`）；`bilingual.js translateTextsSmart` 加
+      `onItem(index, zh)` 逐段定稿回调 + 缓存分流/回填；
+      `deviceTranslate.js translateDevice(texts, onProgress, onItem)`、
+      `freeTranslation.js translateTexts(..., onItem)` 同步加逐段回调；
+      `workScreen.jsx` 改逐项 `setMetaZh` 流式上屏（标题/简介先、章节名后）；
+      `chapterReader.jsx` 在线分支去掉 6 段批等待改逐段写 DOM（device 串行
+      分支与 `splitLongText` 整段一次、门禁重试次数不变）。同步上游时按
+      插入式接入：新模块独立，回调为可选参数，不改函数返回契约。
     - Firebase：`package.json` `@react-native-firebase/app|analytics`、
       `android/build.gradle` google-services classpath、
       `android/app/build.gradle` apply 插件、`google-services.json`
