@@ -113,6 +113,23 @@ export async function ao3Request(url, options = {}) {
         await sleep(attempt === 1 ? 600 : 1500);
         continue;
       }
+      // 403 单独记一条：4xx 不重试（见上方注释），但要能从诊断区分
+      // 挑战页/限流/路径拒绝。只记状态与 cf-mitigated 头是否存在，
+      // 不记响应体与 cookie（Go 侧已有 body500 特征记录，两边互补）。
+      if (response.status === 403) {
+        let mitigated = '';
+        try {
+          mitigated = String(response.headers?.get?.('cf-mitigated') || '');
+        } catch {}
+        diagEvent('ao3_transport_403', {
+          method,
+          url: String(url).slice(0, 100),
+          status: '403',
+          cf_mitigated: mitigated.slice(0, 40),
+          attempt: String(attempt),
+          channel: 'unified-ech',
+        });
+      }
       diagEvent('ao3_transport_ok', {
         method,
         url: String(url).slice(0, 100),

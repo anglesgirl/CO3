@@ -744,20 +744,29 @@ func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// 403 诊断：CF challenge / 风控 / 其他？把响应体前 500 字节打进状态，
 	// 下次再 403 直接从日志看出是哪类拦截（challenge-platform=CF 验证页）。
+	// 2027-01-02 补强：同时记关键响应头（cf-ray/cf-mitigated/retry-after/server），
+	// 区分挑战页（cf-mitigated: challenge）、限流/边缘拒绝（cf-ray 在场）、
+	// 源站路径拒绝（PLAIN）三类；仍只记头值与 body 前 500 字节特征，
+	// 不记 cookie/正文。marker 增加 Just a moment/Attention Required 识别，
+	// 与 echKy.js 的分类口径保持一致。
 	if resp.StatusCode == 403 {
 		head := make([]byte, 500)
 		n, _ := io.ReadFull(resp.Body, head)
 		marker := ""
 		body := string(head[:n])
 		switch {
-		case strings.Contains(body, "challenge-platform") || strings.Contains(body, "_cf_chl_opt"):
+		case strings.Contains(body, "challenge-platform") || strings.Contains(body, "_cf_chl_opt") ||
+			strings.Contains(body, "Just a moment") || strings.Contains(body, "Attention Required"):
 			marker = "CF_CHALLENGE"
 		case strings.Contains(body, "cf-error-details") || strings.Contains(body, "cf-ray"):
 			marker = "CF_ERROR_PAGE"
 		default:
 			marker = "PLAIN"
 		}
-		setStatus("403 %s %s (%s): %q", r.Method, r.URL.Path, marker, body)
+		setStatus("403 %s %s (%s) cf-ray=%q cf-mitigated=%q retry-after=%q server=%q body500=%q",
+			r.Method, r.URL.Path, marker,
+			resp.Header.Get("Cf-Ray"), resp.Header.Get("Cf-Mitigated"),
+			resp.Header.Get("Retry-After"), resp.Header.Get("Server"), body)
 	}
 
 	if loc := resp.Header.Get("Location"); loc != "" {
