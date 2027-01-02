@@ -255,3 +255,44 @@ func TestDrainLogsKeepsTail(t *testing.T) {
 	logRing = nil
 	logRingMu.Unlock()
 }
+
+func TestDomesticDoHEndpointRefused(t *testing.T) {
+	for _, ep := range []string{
+		"https://dns.alidns.com/dns-query",
+		"https://doh.pub/dns-query",
+		"https://doh.360.cn/dns-query",
+		"https://223.5.5.5/dns-query",
+		"https://119.29.29.29/dns-query",
+	} {
+		if !isDomesticDoHEndpoint(ep) {
+			t.Fatalf("domestic endpoint not refused: %s", ep)
+		}
+		if ips := resolveDoHHostIPs(ep); len(ips) != 0 {
+			t.Fatalf("domestic endpoint got seed IPs %v: %s", ips, ep)
+		}
+	}
+	if isDomesticDoHEndpoint("https://example.cloudflare-gateway.com/dns-query") {
+		t.Fatal("gateway endpoint must not be treated as domestic")
+	}
+	if ips := resolveDoHHostIPs("https://dns.alidns.com/dns-query,https://example.cloudflare-gateway.com/dns-query"); len(ips) == 0 {
+		t.Fatal("gateway seed IPs expected after skipping domestic endpoint")
+	}
+	if ips := resolveDoHHostIPs("https://unknown.example.com/dns-query"); len(ips) != 0 {
+		t.Fatalf("unknown endpoint host must fail closed, got %v", ips)
+	}
+}
+
+func TestDialCandidatesNoSystemDNS(t *testing.T) {
+	mu.Lock()
+	oldCustom, oldUp := customIPs, upstreamIPs
+	customIPs, upstreamIPs = nil, nil
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		customIPs, upstreamIPs = oldCustom, oldUp
+		mu.Unlock()
+	}()
+	if got := dialCandidates("archiveofourown.org:443"); len(got) != 0 {
+		t.Fatalf("no IP candidates must stay empty (fail-closed), got %v", got)
+	}
+}

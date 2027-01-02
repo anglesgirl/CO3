@@ -1141,6 +1141,9 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 			}
 		}
 
+		if len(cands) == 0 {
+			return nil, fmt.Errorf("no clean DoH-resolved addresses for %s; fail-closed, no system DNS", host)
+		}
 		d := &net.Dialer{Timeout: dialTimeout}
 		var raw net.Conn
 		dialedIP := ""
@@ -1440,56 +1443,63 @@ func parseIPList(s string) []string {
 	return out
 }
 
-// resolveDoHHostIPs 解析 DoH 端点域名(如 pieqllv9i7.cloudflare-gateway.com)
-// 的 IP 列表,用于自动并入 ECH 握手候选。系统 DNS 解析失败时回退内置快照。
-// doh 参数可能是逗号分隔的多个端点,取第一个能解析的即可。
+// domesticDoHHosts 是国内公共 DoH（阿里/腾讯/360/OneDNS 等）。
+// 2027-01-02 用户定：被污染域名禁用国内 DoH 解析，只走干净种子/Gateway，
+// 失败 fail-closed。用户自填/远程配置下发的国内端点一律跳过不用。
+var domesticDoHHosts = map[string]bool{
+	"dns.alidns.com": true, "doh.pub": true, "dns.pub": true,
+	"doh.360.cn": true, "dns.360.cn": true,
+	"doh.onedns.net": true, "dns.onedns.net": true,
+	"223.5.5.5": true, "223.6.6.6": true,
+	"119.29.29.29": true, "119.28.28.28": true,
+	"180.76.76.76": true, "114.114.114.114": true,
+}
+
+func isDomesticDoHEndpoint(endpoint string) bool {
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil {
+		return false
+	}
+	return domesticDoHHosts[strings.ToLower(u.Hostname())]
+}
+
+// cleanDoHSeedIPs 是已知干净 DoH 端点域名的种子 IP（直连+SNI，不经任何
+// DNS 解析）。Gateway 端点用内置快照；其余只认官方 anycast 种子。
+// 未知端点域名没有干净种子 → 返回 nil，上层 fail-closed，绝不拿系统
+// DNS 解析端点域名（端点域名本身就可能被污染）。
+func cleanDoHSeedIPs(host string) []string {
+	h := strings.ToLower(host)
+	switch {
+	case net.ParseIP(h) != nil:
+		return []string{h}
+	case strings.HasSuffix(h, ".cloudflare-gateway.com") || h == "cloudflare-gateway.com":
+		return append([]string(nil), builtinDoHHostIPs...)
+	case h == "cloudflare-dns.com":
+		return []string{"1.1.1.1", "1.0.0.1"}
+	case h == "dns.google":
+		return []string{"8.8.8.8", "8.8.4.4"}
+	case h == "dns.quad9.net":
+		return []string{"9.9.9.9", "149.112.112.112"}
+	}
+	return nil
+}
+
+// resolveDoHHostIPs 返回 DoH 端点域名的干净种子 IP 列表，用于直连端点
+// （SNI/Host 仍是端点域名）。不查系统 DNS、不查国内 DoH：端点域名本身
+// 可能被污染，系统解析结果不可信（旧逻辑系统 DNS 优先+快照兜底，已撤）。
+// doh 参数可能是逗号分隔的多个端点，取第一个有干净种子的即可；
+// 国内端点直接跳过。都没有种子时返回 nil，上层 fail-closed。
 func resolveDoHHostIPs(doh string) []string {
 	for _, part := range strings.Split(doh, ",") {
 		part = strings.TrimSpace(part)
+		if part == "" || isDomesticDoHEndpoint(part) {
+			continue
+		}
 		u, err := url.Parse(part)
 		if err != nil || u.Hostname() == "" {
 			continue
 		}
-		host := u.Hostname()
-		var ips []string
-		// ⚠️ net.LookupHost 无超时：移动宽带被污染的系统 DNS 能卡 30s+
-		// （2026-08-15 实测：第二次冷启动 Start() 卡 30s，works 请求在
-		// beforeRequest 等 getEchBase 干等）。3s 超时，失败走内置快照。
-		type lookupRes struct {
-			addrs []string
-			err   error
-		}
-		lch := make(chan lookupRes, 1)
-		go func() {
-			addrs, err := net.LookupHost(host)
-			lch <- lookupRes{addrs, err}
-		}()
-		select {
-		case r := <-lch:
-			if r.err == nil {
-				for _, a := range r.addrs {
-					if net.ParseIP(a) != nil {
-						ips = append(ips, a)
-					}
-				}
-			}
-		case <-time.After(3 * time.Second):
-			// 超时：跳过系统 DNS，直接用内置快照
-		}
-		// 内置快照兜底(系统 DNS 被污染时仍能用)。
-		for _, b := range builtinDoHHostIPs {
-			found := false
-			for _, a := range ips {
-				if a == b {
-					found = true
-					break
-				}
-			}
-			if !found {
-				ips = append(ips, b)
-			}
-		}
-		if len(ips) > 0 {
+		if ips := cleanDoHSeedIPs(u.Hostname()); len(ips) > 0 {
 			return ips
 		}
 	}
@@ -1497,7 +1507,9 @@ func resolveDoHHostIPs(doh string) []string {
 }
 
 // dialCandidates returns the addresses to try, in order:
-// user-supplied IPs, then DoH-resolved (IPv4 first), then system DNS.
+// user-supplied IPs, then DoH-resolved (IPv4 first). No system-DNS
+// last resort: the target host is poisoned, fail closed instead
+// (2027-01-02 用户定).
 func dialCandidates(addr string) []string {
 	_, port, err := net.SplitHostPort(addr)
 	if err != nil || port == "" {
@@ -1508,14 +1520,14 @@ func dialCandidates(addr string) []string {
 	ips := append([]string(nil), upstreamIPs...)
 	mu.Unlock()
 
-	out := make([]string, 0, len(custom)+len(ips)+1)
+	out := make([]string, 0, len(custom)+len(ips))
 	for _, ip := range custom {
 		out = append(out, net.JoinHostPort(ip, port))
 	}
 	for _, ip := range ips {
 		out = append(out, net.JoinHostPort(ip, port))
 	}
-	return append(out, addr) // last resort: system DNS
+	return out
 }
 
 // echDialContext dials the upstream and performs a TLS 1.3 handshake with ECH.
@@ -1592,7 +1604,7 @@ type dohResp struct {
 // so the public ECH config could never be fetched or cached. The DoH endpoint
 // is a Cloudflare domain, so the same preferred CF edge IPs apply.
 // Returns nil when no preferred IPs are configured (use system DNS).
-// dohHostIPCache 缓存 DoH 端点域名解析结果（系统 DNS 3s 超时 + 内置快照兜底）。
+// dohHostIPCache 缓存 DoH 端点干净种子 IP。
 // dohDialContext 被 dohQueryContext 每端点每次调用，旧逻辑每次都重新
 // net.LookupHost（最坏 3s）并重复合并内置快照——冷启动拉新路径上这是
 // 每路查询都要付的固定税（2027-01-01 292 复盘）。解析一次缓存 5 分钟，
@@ -1626,7 +1638,7 @@ func dohDialContext() func(ctx context.Context, network, addr string) (net.Conn,
 	// 2026-12-31 修复（第三批包真机 DoH 全灭）：无 customIPs 时旧逻辑返回
 	// nil 直接走系统 DNS，而电信网络下网关端点域名（pieqllv9i7.*.com）
 	// 系统解析正是被污染/超时卡死的那一环；resolveDoHHostIPs 已写好
-	// （系统 DNS 3s 超时 + 内置 162.159.36.5/20 兜底）却全仓无人调用。
+	// （内置种子兜底）却全仓无人调用。
 	// 现在从 activeDoH 解析端点 IP 作为直连候选（SNI 仍是端点域名），
 	// customIPs（目标域官方段）排在最前、端点 IP 殿后——注意 Gateway 段
 	// IP 只能用来连 DoH 端点本身，绝不能并入连 AO3 的 customIPs（CF 1034）。
@@ -1636,15 +1648,21 @@ func dohDialContext() func(ctx context.Context, network, addr string) (net.Conn,
 		hostsMu.Unlock()
 		custom = dohHostIPsCached(doh)
 	}
-	if len(custom) == 0 {
-		return nil
-	}
+	// 无干净种子时也返回拨号器（不返回 nil 走系统 DNS）：只允许 IP 字面量
+	// 端点，其余 fail-closed。种子 IP 全部失败同样 fail-closed，绝不回退
+	// 系统解析端点域名（2027-01-02 用户定）。
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		_, port, err := net.SplitHostPort(addr)
-		if err != nil {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || port == "" {
 			port = "443"
 		}
 		d := &net.Dialer{Timeout: dohTimeout}
+		if len(custom) == 0 {
+			if net.ParseIP(host) != nil {
+				return d.DialContext(ctx, network, addr)
+			}
+			return nil, errors.New("no clean seed IP for DoH endpoint host; refusing system DNS (fail-closed)")
+		}
 		var lastErr error
 		for _, ip := range custom {
 			conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip, port))
@@ -1653,11 +1671,7 @@ func dohDialContext() func(ctx context.Context, network, addr string) (net.Conn,
 			}
 			lastErr = err
 		}
-		if lastErr != nil {
-			// 优选 IP 全部失败时回退系统解析,避免 DoH 直接断网。
-			setDNSInfo("DoH preferred IPs failed (%v), falling back to system DNS", lastErr)
-			return d.DialContext(ctx, network, addr)
-		}
+		setDNSInfo("DoH seed IPs all failed (%v); fail-closed, no system DNS fallback", lastErr)
 		return nil, lastErr
 	}
 }
@@ -1681,6 +1695,11 @@ func dohQueryContext(ctx context.Context, endpoint, name, qtype string) (*dohRes
 	for _, base := range strings.Split(endpoint, ",") {
 		base = strings.TrimSpace(base)
 		if base == "" {
+			continue
+		}
+		if isDomesticDoHEndpoint(base) {
+			// 国内 DoH 不得解析被污染域名（2027-01-02 用户定），跳过该端点。
+			lastErr = errors.New("domestic DoH endpoint refused for protected domains")
 			continue
 		}
 		if time.Now().After(deadline) {
