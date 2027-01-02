@@ -141,7 +141,29 @@ export async function ao3Request(url, options = {}) {
     } catch (error) {
       lastError = error;
       const msg = String(error?.message || error);
+      // Go 代理把「Edge IP Restricted 换 IP 重试耗尽」回成 502 并在
+      // 响应体写 edge_restricted（逐 IP 拒绝、非人机验证）。ky 抛错
+      // 只带状态码文案、响应体需手动读——读一小段打标，让
+      // requestManager 能显示可读原因而非 http_502。不重试：Go 已
+      // 拉黑坏 IP 并换过线路，同请求在 JS 层再试只会重复撞墙。
+      let edgeRestricted = false;
+      try {
+        const errResp = error?.response;
+        if (errResp && typeof errResp.clone === 'function') {
+          const probe = await errResp.clone().text();
+          if (String(probe).includes('edge_restricted')) {
+            edgeRestricted = true;
+            diagEvent('ao3_transport_edge_restricted', {
+              method,
+              url: String(url).slice(0, 100),
+              attempt: String(attempt),
+              channel: 'unified-ech',
+            });
+          }
+        }
+      } catch {}
       const retryable =
+        !edgeRestricted &&
         /timeout|timed out|502|503|525|network|reset|econn|fetch failed|request failed/i.test(msg);
       if (attempt < maxAttempts && retryable) {
         diagEvent('ao3_transport_retry', {
@@ -158,9 +180,17 @@ export async function ao3Request(url, options = {}) {
         method,
         url: String(url).slice(0, 100),
         error: msg.slice(0, 160),
+        edgeRestricted: edgeRestricted ? 'true' : '',
         attempt: String(attempt),
         channel: 'unified-ech',
       });
+      if (edgeRestricted) {
+        const tagged = new Error('edge_restricted');
+        tagged.name = 'EchFetchError';
+        tagged.why = 'edge_restricted';
+        tagged.cause = error;
+        throw tagged;
+      }
       throw error;
     }
   }

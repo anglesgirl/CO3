@@ -296,3 +296,36 @@ func TestDialCandidatesNoSystemDNS(t *testing.T) {
 		t.Fatalf("no IP candidates must stay empty (fail-closed), got %v", got)
 	}
 }
+
+func TestIsEdgeRestricted(t *testing.T) {
+if !isEdgeRestricted("<title>Edge IP Restricted | archiveofourown.org | Cloudflare</title>") {
+t.Fatal("Edge IP Restricted title must be detected")
+}
+if isEdgeRestricted("<title>Just a moment...</title>") {
+t.Fatal("challenge page must not be classified as edge restricted")
+}
+if isEdgeRestricted("") {
+t.Fatal("empty body must not be edge restricted")
+}
+}
+
+func TestFilterBlocked(t *testing.T) {
+hc := &hostConf{}
+cands := []string{"1.1.1.1:443", "2.2.2.2:443", "3.3.3.3:443"}
+hc.blockEdgeIP("2.2.2.2:443")
+got := hc.filterBlocked(cands)
+if len(got) != 2 || got[0] != "1.1.1.1:443" || got[1] != "3.3.3.3:443" {
+t.Fatalf("blocked IP must be skipped, got %v", got)
+}
+// 全部冷却时 fail-open：只保留最早到期的一个，绝不断网。
+hc.blockEdgeIP("1.1.1.1:443")
+hc.blockEdgeIP("3.3.3.3:443")
+got = hc.filterBlocked(cands)
+if len(got) != 1 {
+t.Fatalf("all blocked must keep exactly one candidate, got %v", got)
+}
+// 单候选原样返回（冷却也不能把唯一线路删光）。
+if got := hc.filterBlocked([]string{"2.2.2.2:443"}); len(got) != 1 {
+t.Fatalf("single candidate must pass through, got %v", got)
+}
+}

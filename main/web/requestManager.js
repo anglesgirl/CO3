@@ -105,14 +105,21 @@ async function checkSessionExpiry() {
 // （一次业务请求只发一次）。非保护域保留上游 WebView 回退行为。
 async function fallbackOrSurfaced(url, hostname, why) {
   if (isEchProtectedUrl(url)) {
-    diagEvent('ech_fetch_fail', {
+  diagEvent('ech_fetch_fail', {
       url: url.slice(0, 90),
       host: hostname,
       why,
       protected: 'true',
       note: '受保护域，不回退 WebView；如实抛出真实原因',
     });
-    const err = new Error(`ECH 请求失败（${why}）`);
+    // edge_restricted：Go 侧已把逐 IP 拒绝的地址冷却并在同请求内换 IP
+    // 重试，仍失败才到这里——文案说清是线路 IP 被拒、可点重试换线路，
+    // 不用 http_403 这类代码词让用户误以为被封号/验证。
+    const shownWhy =
+      why === 'edge_restricted'
+        ? '该线路IP被拒（已自动切换线路仍失败），请点重试'
+        : why;
+    const err = new Error(`ECH 请求失败（${shownWhy}）`);
     err.name = 'EchFetchError';
     err.why = why;
     throw err;
@@ -151,6 +158,11 @@ export default async function getUrl(url, noWebview = false) {
     console.log(`[GET] fetched via ECH transport: ${url}`);
     return html;
   } catch (err) {
+    // Go 换 IP 重试耗尽的 edge_restricted（ao3Transport 已打标）：
+    // 走受保护域统一出口显示可读原因，绝不回退 WebView。
+    if (err?.why === 'edge_restricted') {
+      return await fallbackOrSurfaced(url, hostname, 'edge_restricted');
+    }
     if (
       cloudflareErrorCodes.includes(err?.response?.status) ||
       err instanceof TimeoutError
@@ -229,6 +241,22 @@ export async function postUrl(
       textMethod: async () => text,
     };
   } catch (err) {
+    if (err?.why === 'edge_restricted') {
+      // 与 GET 同口径：显示可读原因，保持 fail-closed 不回退 WebView。
+      diagEvent('ech_fetch_fail', {
+        url: String(url).slice(0, 90),
+        host: hostname,
+        why: 'edge_restricted',
+        protected: 'true',
+        note: '受保护域 POST 遇 Edge IP Restricted，Go 已换 IP 重试仍失败',
+      });
+      const shown = new Error(
+        'ECH 请求失败（该线路IP被拒（已自动切换线路仍失败），请点重试）',
+      );
+      shown.name = 'EchFetchError';
+      shown.why = 'edge_restricted';
+      throw shown;
+    }
     if (err && err.name === 'EchFetchError') throw err;
     if (
       cloudflareErrorCodes.includes(err?.response?.status) ||

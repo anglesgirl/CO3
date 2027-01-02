@@ -147,6 +147,25 @@
       `chapterReader.jsx` 在线分支去掉 6 段批等待改逐段写 DOM（device 串行
       分支与 `splitLongText` 整段一次、门禁重试次数不变）。同步上游时按
       插入式接入：新模块独立，回调为可选参数，不改函数返回契约。
+    - Edge IP Restricted 逐 IP 冷却换 IP（2027-01-02，d5604aa 之后）：
+      `ech/echproxy/echproxy.go` 新增 `isEdgeRestricted`（判响应体含
+      "Edge IP Restricted"）、`hostConf.blockedIP/lastDial` 冷却表
+      （`edgeBlockTTL`=30min）、`blockEdgeIP`/`filterBlocked`（全冷却
+      放行最早到期一个，fail-open 防断网）、`lastDialedIP`/
+      `setLastDialedIP`（三处握手成功点 + plainTLSHandshake 回写）；
+      `hostDialContext` 候选经 `filterBlocked` 过滤；`ServeHTTP` 请求体
+      整读（上限 1MB）+ `newReq` 工厂（头复制/Referer·Origin 改写/
+      `normalizeBrowserHeaders` 收进工厂，重试与首发一致），403 命中
+      EDGE_RESTRICTED 且可重放时拉黑最近对端 IP、关 h1/h2 空闲连接、
+      换 IP 重试最多 2 次（总预算内），耗尽回 502
+      `edge_restricted (all candidate IPs refused)`；初始 403 前 500
+      字节拼回 body 透传。JS 侧：`ao3Transport.js` 捕获 502 时 clone
+      读响应体打标 `ao3_transport_edge_restricted` 并抛
+      `why=edge_restricted`（不再在 JS 层重试）；`requestManager.js`
+      GET/POST 受保护域统一显示「该线路IP被拒（已自动切换线路仍
+      失败），请点重试」，保持 fail-closed 不回退 WebView。同步上游
+      时注意 `ServeHTTP` 的 403 段与 `newReq` 工厂不可被上游覆盖；
+      DoH IP 优先、优选 fallback 殿后的候选顺序保持不变。
     - Firebase：`package.json` `@react-native-firebase/app|analytics`、
       `android/build.gradle` google-services classpath、
       `android/app/build.gradle` apply 插件、`google-services.json`

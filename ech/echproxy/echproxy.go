@@ -13,6 +13,7 @@
 package echproxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -270,6 +271,13 @@ type hostConf struct {
 	echSource string
 	as13335   bool
 	transport http.RoundTripper
+	// blockedMu/blockedIP：Edge IP Restricted 的逐 IP 冷却表（host:port -> 到期时间）。
+	// 2027-01-02 真机诊断实锤：同一会话在 104.20.9.2 上 200、轮到优选兜底 IP
+	// 108.162.192.92 时全部 403 Edge IP Restricted 且被连接池复用反复重试同一坏 IP。
+	// 冷却期内拨号跳过该 IP；全部候选都在冷却时放行最早到期的一个，避免断网。
+	blockedMu sync.Mutex
+	blockedIP map[string]time.Time
+	lastDial  string // 最近一次 ECH 握手成功的对端 host:port（受限定位用）
 }
 
 func (hc *hostConf) getECH() []byte {
@@ -294,6 +302,72 @@ func (hc *hostConf) setECHSource(source string) {
 	hc.echMu.Lock()
 	hc.echSource = source
 	hc.echMu.Unlock()
+}
+
+// edgeBlockTTL 是 Edge IP Restricted 命中后的冷却时长。受限是逐边缘 IP 的
+// 策略拒绝（与 ECH 配置无关），冷却半小时后允许再探一次，避免永久拉黑。
+const edgeBlockTTL = 30 * time.Minute
+
+// blockEdgeIP 把 addr（host:port 形式）加入本 host 的冷却表。
+func (hc *hostConf) blockEdgeIP(addr string) {
+	hc.blockedMu.Lock()
+	if hc.blockedIP == nil {
+		hc.blockedIP = map[string]time.Time{}
+	}
+	hc.blockedIP[addr] = time.Now().Add(edgeBlockTTL)
+	hc.blockedMu.Unlock()
+	noteLog("edge_restricted ip=%s cooled for %v", addr, edgeBlockTTL)
+}
+
+// filterBlocked 从候选里剔除冷却中的 IP；全部被冷却时只保留最早到期的一个
+// （fail-open 到可达性优先于冷却，绝不因冷却把自己断网）。
+func (hc *hostConf) filterBlocked(cands []string) []string {
+	hc.blockedMu.Lock()
+	defer hc.blockedMu.Unlock()
+	if len(hc.blockedIP) == 0 || len(cands) <= 1 {
+		return cands
+	}
+	now := time.Now()
+	kept := make([]string, 0, len(cands))
+	var soonest string
+	var soonestUntil time.Time
+	for _, c := range cands {
+		until, blocked := hc.blockedIP[c]
+		if !blocked || now.After(until) {
+			kept = append(kept, c)
+			continue
+		}
+		if soonest == "" || until.Before(soonestUntil) {
+			soonest, soonestUntil = c, until
+		}
+	}
+	if len(kept) == 0 && soonest != "" {
+		return []string{soonest}
+	}
+	return kept
+}
+
+// lastDialedIP 返回本 host 最近一次成功握手的对端（host:port），供响应层
+// 在 Edge Restricted 时定位要冷却的 IP。
+func (hc *hostConf) lastDialedIP() string {
+	hc.blockedMu.Lock()
+	defer hc.blockedMu.Unlock()
+	return hc.lastDial
+}
+
+func (hc *hostConf) setLastDialedIP(addr string) {
+	hc.blockedMu.Lock()
+	hc.lastDial = addr
+	hc.blockedMu.Unlock()
+}
+
+// hostConfFor 按主机名取已缓存的 hostConf（无则 nil）；供无 hc 引用的
+// 拨号辅助函数（如 plainTLSHandshake）回写最近对端 IP。
+func hostConfFor(host string) (*hostConf, bool) {
+	hostsMu.Lock()
+	defer hostsMu.Unlock()
+	hc, ok := hostConfs[host]
+	return hc, ok
 }
 
 // echRefreshMu 是 ECH 配置拉取的单航班信号量。用 channel 而不是
@@ -671,44 +745,62 @@ func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// req.fail 会分类为 stage=timeout,JS 侧也能拿到明确失败。
 	upCtx, upCancel := context.WithTimeout(r.Context(), upstreamReqBudget)
 	defer upCancel()
-	req, err := http.NewRequestWithContext(upCtx, r.Method, outURL.String(), r.Body)
+	// 请求体先整读进内存：Edge IP Restricted 换 IP 重试时需要重放同一 body
+	//（流式 Body 只能消费一次）。业务请求体都很小（登录/kudo 表单），整读
+	// 安全；超过上限的流式大上传直接拒绝重放能力（retriable=false）。
+	var bodyBytes []byte
+	retriable := r.Body == nil || r.ContentLength == 0
+	if r.Body != nil && r.ContentLength != 0 {
+		b, rerr := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if rerr != nil || int64(len(b)) > 1<<20 {
+			http.Error(w, "echproxy: request body too large", http.StatusBadGateway)
+			return
+		}
+		bodyBytes = b
+		retriable = true
+	}
+	newReq := func() (*http.Request, error) {
+		var body io.Reader
+		if bodyBytes != nil {
+			body = bytes.NewReader(bodyBytes)
+		}
+		nr, nerr := http.NewRequestWithContext(upCtx, r.Method, outURL.String(), body)
+		if nerr != nil {
+			return nil, nerr
+		}
+		for k, vv := range r.Header {
+			if hopByHop[k] || k == "Host" || k == "X-Ech-Target" {
+				continue
+			}
+			for _, v := range vv {
+				nr.Header.Add(k, v)
+			}
+		}
+		nr.Host = target
+		// 应用层域名改写与指纹归一化收进工厂：重试请求必须与首发完全一致
+		//（Referer/Origin 泄漏 127.0.0.1 会被 AO3 服务端拒绝登录）。
+		if v := nr.Header.Get("Referer"); v != "" {
+			if u, err := url.Parse(v); err == nil && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost") {
+				u.Scheme = "https"
+				u.Host = target
+				nr.Header.Set("Referer", u.String())
+			}
+		}
+		if v := nr.Header.Get("Origin"); v != "" {
+			if u, err := url.Parse(v); err == nil && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost") {
+				u.Scheme = "https"
+				u.Host = target
+				nr.Header.Set("Origin", u.String())
+			}
+		}
+		normalizeBrowserHeaders(nr)
+		return nr, nil
+	}
+	req, err := newReq()
 	if err != nil {
 		http.Error(w, "echproxy: bad request: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	for k, vv := range r.Header {
-		if hopByHop[k] || k == "Host" || k == "X-Ech-Target" {
-			continue
-		}
-		for _, v := range vv {
-			req.Header.Add(k, v)
-		}
-	}
-	req.Host = target
-	// 应用层域名改写: WebView/App 的请求 URL 是 127.0.0.1(本地代理地址),
-	// Referer/Origin 头泄漏非官方域名 → AO3 服务端拒绝登录(auth_error,
-	// 2026-08-13 playwright 实测: 表单提交 Referer=http://127.0.0.1:PORT)。
-	// ECH 只保护网络层(TLS 隐藏 SNI),应用层来源必须与真实一致——重写为
-	// 官方域名,服务端看到的来源与直连官方完全相同。
-	if v := req.Header.Get("Referer"); v != "" {
-		if u, err := url.Parse(v); err == nil && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost") {
-			u.Scheme = "https"
-			u.Host = target
-			req.Header.Set("Referer", u.String())
-		}
-	}
-	if v := req.Header.Get("Origin"); v != "" {
-		if u, err := url.Parse(v); err == nil && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost") {
-			u.Scheme = "https"
-			u.Host = target
-			req.Header.Set("Origin", u.String())
-		}
-	}
-	// 浏览器指纹归一化（见 browser.go）：UA/Sec-CH-UA 与 uTLS
-	// HelloChrome_131 的 ClientHello 同版本；Accept-Language /
-	// Sec-Fetch-* 缺失时按浏览器惯例补齐。WebView 与 RN 两条链路
-	// 在此收敛到同一画像，消除 Go/OkHttp 特征头。
-	normalizeBrowserHeaders(req)
 
 	resp, err := h.client.Do(req)
 	if err != nil {
@@ -749,6 +841,10 @@ func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 源站路径拒绝（PLAIN）三类；仍只记头值与 body 前 500 字节特征，
 	// 不记 cookie/正文。marker 增加 Just a moment/Attention Required 识别，
 	// 与 echKy.js 的分类口径保持一致。
+	// 同日再补：Edge IP Restricted 是逐边缘 IP 拒绝（非人机挑战），命中后
+	// 拉黑该 IP 并换连接在总预算内重试（见下方重试段），不再原样透传 403
+	// 让上层对同一坏 IP 反复重试；其余 403 仍原样透传，只记诊断。
+	edgeRestricted := false
 	if resp.StatusCode == 403 {
 		head := make([]byte, 500)
 		n, _ := io.ReadFull(resp.Body, head)
@@ -758,6 +854,9 @@ func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case strings.Contains(body, "challenge-platform") || strings.Contains(body, "_cf_chl_opt") ||
 			strings.Contains(body, "Just a moment") || strings.Contains(body, "Attention Required"):
 			marker = "CF_CHALLENGE"
+		case isEdgeRestricted(body):
+			marker = "EDGE_RESTRICTED"
+			edgeRestricted = true
 		case strings.Contains(body, "cf-error-details") || strings.Contains(body, "cf-ray"):
 			marker = "CF_ERROR_PAGE"
 		default:
@@ -767,6 +866,81 @@ func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.Method, r.URL.Path, marker,
 			resp.Header.Get("Cf-Ray"), resp.Header.Get("Cf-Mitigated"),
 			resp.Header.Get("Retry-After"), resp.Header.Get("Server"), body)
+		// 前 500 字节已读出做标记：普通 403 透传前必须拼回，否则
+		// 上层拿到的是截断响应体（Edge Restricted 重试段会关掉
+		// 原 resp，不受影响）。
+		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(head[:n]), resp.Body))
+		if edgeRestricted && retriable {
+			// 定位肇事 IP：本 host 最近一次握手成功的对端；取不到则跳过拉黑
+			// 只关池换连接（新连接仍会走冷却后的候选）。
+			if hc, ok := hostConfFor(target); ok {
+				if bad := hc.lastDialedIP(); bad != "" {
+					hc.blockEdgeIP(bad)
+					noteLog("req.edge_restricted stage=edge_restricted method=%s path=%s ip=%s", r.Method, r.URL.Path, bad)
+				}
+				// 淘汰连接池：关掉该 host 的空闲连接，强制下一请求重新拨号
+				// 到未冷却的 IP；不清池则旧连接会被复用继续撞同一受限 IP。
+				if ht, ok2 := hc.transport.(*hostTransport); ok2 {
+					ht.h1.CloseIdleConnections()
+					ht.h2.CloseIdleConnections()
+				}
+			}
+			resp.Body.Close()
+			// 换 IP 重试：新请求经 hostDialContext 时 filterBlocked 已跳过
+			// 冷却 IP。最多再试 2 次（总预算 20s 内，第二次命中直接透传）。
+			// 注意：resp 在此关闭后由重试结果接管，成功恢复时不再 defer
+			// 重复关闭（透传段统一收尾）；全部重试失败/耗尽才走下方报错。
+			for attempt := 1; attempt <= 2; attempt++ {
+				if upCtx.Err() != nil {
+					break
+				}
+				req2, nerr := newReq()
+				if nerr != nil {
+					break
+				}
+				resp2, derr := h.client.Do(req2)
+				if derr != nil {
+					noteLog("req.edge_restricted_retry_fail attempt=%d err=%v", attempt, derr)
+					break
+				}
+				if resp2.StatusCode == 403 {
+					head2 := make([]byte, 500)
+					n2, _ := io.ReadFull(resp2.Body, head2)
+					if isEdgeRestricted(string(head2[:n2])) {
+						// 又撞受限 IP：继续拉黑并换下一个（预算内）。
+						if hc, ok := hostConfFor(target); ok {
+							if bad := hc.lastDialedIP(); bad != "" {
+								hc.blockEdgeIP(bad)
+							}
+							if ht, ok2 := hc.transport.(*hostTransport); ok2 {
+								ht.h1.CloseIdleConnections()
+								ht.h2.CloseIdleConnections()
+							}
+						}
+						resp2.Body.Close()
+						continue
+					}
+					// 非受限 403：把已读的 500 字节拼回 body 透传，不丢数据。
+					resp2.Body = io.NopCloser(io.MultiReader(bytes.NewReader(head2[:n2]), resp2.Body))
+				}
+				resp = resp2
+				edgeRestricted = false
+				noteLog("req.edge_restricted_recovered attempt=%d status=%d dur=%v", attempt, resp.StatusCode, time.Since(reqStart))
+				break
+			}
+			if edgeRestricted {
+				// 重试耗尽仍受限：回 502 + stage=edge_restricted 明确错误
+				//（上层 ky 抛错后 requestManager 显示该原因，诊断可定位），
+				// 不再把上游 403 原样透传让 JS 对同一会话反复重试；连接池
+				// 已关、坏 IP 已冷却，下一次用户重试会走新 IP。
+				if resp != nil && resp.Body != nil {
+					resp.Body.Close()
+				}
+				noteLog("req.fail stage=edge_restricted method=%s path=%s dur=%v", r.Method, r.URL.Path, time.Since(reqStart))
+				http.Error(w, "echproxy: upstream error: edge_restricted (all candidate IPs refused)", http.StatusBadGateway)
+				return
+			}
+		}
 	}
 
 	if loc := resp.Header.Get("Location"); loc != "" {
@@ -807,6 +981,15 @@ func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+// isEdgeRestricted 判断 403 响应体是否为 Cloudflare 的逐边缘 IP 拒绝页
+// （标题 "Edge IP Restricted | <host> | Cloudflare"）。2027-01-02 真机诊断
+// 实锤：同一会话同 ECH 配置在 104.20.9.2 上 200、优选兜底 IP
+// 108.162.192.92 上全部 403 该页——是逐 IP 拒绝而非人机挑战（无
+// challenge-platform 标记），换 IP 即可恢复，刷新 ECH 无意义。
+func isEdgeRestricted(body string) bool {
+	return strings.Contains(body, "Edge IP Restricted")
 }
 
 func cookieContains(cookies []string, name string) bool {
@@ -1149,6 +1332,9 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 				cands = append(cands, net.JoinHostPort(ip, port))
 			}
 		}
+		// Edge Restricted 冷却过滤：被 CF 逐 IP 拒绝的地址本会话内跳过
+		// （全部候选冷却时 filterBlocked 自动放行最早到期的一个）。
+		cands = hc.filterBlocked(cands)
 
 		if len(cands) == 0 {
 			return nil, fmt.Errorf("no clean DoH-resolved addresses for %s; fail-closed, no system DNS", host)
@@ -1276,6 +1462,7 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 		if !hc.as13335 {
 			// 非 Cloudflare 上游：无 ECH，普通 TLS over DoH 地址。
 			if conn, herr, _ := echAttempt(dialedIP, nil); herr == nil {
+				hc.setLastDialedIP(dialedIP)
 				return conn, nil
 			} else {
 				noteLog("plain TLS via %s failed for non-ECH host %s: %v", dialedIP, host, herr)
@@ -1315,6 +1502,7 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 						storePublicECHCache(cp, host, list)
 					}
 					setShakeInfo("ok via %s ECHAccepted=true dial=%s", orNone(configInfo), cand)
+					hc.setLastDialedIP(cand)
 					return conn, nil, false
 				}
 				lastErr = herr
@@ -1333,6 +1521,7 @@ func hostDialContext(host string, hc *hostConf, insecure bool) func(ctx context.
 						storePublicECHCache(cp, host, rej.RetryConfigList)
 						setConfigInfo("%d bytes for %s, source: server retry_configs (cached)", len(rej.RetryConfigList), host)
 						setShakeInfo("ok via %s ECHAccepted=true source=server retry_configs dial=%s", cand, cand)
+						hc.setLastDialedIP(cand)
 						return conn2, nil, false
 					} else {
 						lastErr = herr2
@@ -1401,6 +1590,9 @@ func plainTLSHandshake(ctx context.Context, host string, d *net.Dialer, cands []
 		}
 		if wasECH {
 			setShakeInfo("ok via %s plain TLS (ECH downgraded)", c)
+		}
+		if hc, ok := hostConfFor(host); ok {
+			hc.setLastDialedIP(c)
 		}
 		return wrapNegotiated(tc), nil
 	}
