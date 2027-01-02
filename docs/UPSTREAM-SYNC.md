@@ -29,6 +29,7 @@
 | `main/utils/analytics.js` | Firebase Analytics 惰性打点（缺失静默） |
 | `main/utils/logExport.js` | 诊断日志导出 |
 | `main/web/account/accountIdentity.js` | 登录后真实用户名/pseud 解析 |
+| `android/app/src/main/res/drawable/splash_window_background.xml`、`drawable-night/` 同名、`drawable-nodpi/splash_frame_{light,dark}_0..7.png` | 冷启动窗口背景：图标+旋转弧线动画+“加载中”跳点（浅色底 `#f9fafb` / 深色底 `#1f2937` 与 JS 主题一致）；由 `values/styles.xml` 的 `AppTheme.android:windowBackground` 引用，JS 首帧渲染后自动覆盖。同步上游时整体保留这三组资源与 styles 里那一行，**不要加 SplashScreen 依赖**。 |
 
 ## 二、对上游文件的接入点（同步时逐项核对，改动都很小）
 

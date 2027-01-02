@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 启动窗口背景（浅色）：冷启动到 JS 首帧之间显示，JS 渲染后自动覆盖。
+     内容：底色（与 JS 浅色主题 #f9fafb 一致）+ 居中图标 + 旋转弧线动画 + “加载中”跳点。
+     夜间版本见 res/drawable-night/splash_window_background.xml（系统夜间模式自动切换）。
+     注意：windowBackground 只在窗口创建早期绘制；动画帧序列由 AnimationDrawable 循环播放，
+     JS 首帧挂载后窗口背景不再可见，无需手动撤除。 -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#f9fafb" />
+        </shape>
+    </item>
+    <item
+        android:width="180dp"
+        android:height="180dp"
+        android:gravity="center">
+        <animation-list
+            android:oneshot="false">
+            <item android:drawable="@drawable/splash_frame_light_0" android:duration="90" />
+            <item android:drawable="@drawable/splash_frame_light_1" android:duration="90" />
+            <item android:drawable="@drawable/splash_frame_light_2" android:duration="90" />
+            <item android:drawable="@drawable/splash_frame_light_3" android:duration="90" />
+            <item android:drawable="@drawable/splash_frame_light_4" android:duration="90" />
+            <item android:drawable="@drawable/splash_frame_light_5" android:duration="90" />
+            <item android:drawable="@drawable/splash_frame_light_6" android:duration="90" />
+            <item android:drawable="@drawable/splash_frame_light_7" android:duration="90" />
+        </animation-list>
+    </item>
+</layer-list>

@@ -4,6 +4,8 @@
     <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
         <!-- Customize your theme here. -->
         <item name="android:editTextBackground">@drawable/rn_edit_text_material</item>
+        <!-- 冷启动窗口背景：JS 首帧前显示“加载中”动画，避免黑屏（见 drawable/splash_window_background.xml，夜间见 drawable-night/）。 -->
+        <item name="android:windowBackground">@drawable/splash_window_background</item>
     </style>
 
 </resources>

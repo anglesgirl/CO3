@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 启动窗口背景（深色/夜间）：与 JS 深色主题底色 #1f2937 一致。
+     系统处于夜间模式时 Android 自动选用本资源；否则用 drawable/ 下的浅色版本。
+     内容与浅色版相同：图标 + 旋转弧线动画 + “加载中”跳点。 -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#1f2937" />
+        </shape>
+    </item>
+    <item
+        android:width="180dp"
+        android:height="180dp"
+        android:gravity="center">
+        <animation-list
+            android:oneshot="false">
+            <item android:drawable="@drawable/splash_frame_dark_0" android:duration="90" />
+            <item android:drawable="@drawable/splash_frame_dark_1" android:duration="90" />
+            <item android:drawable="@drawable/splash_frame_dark_2" android:duration="90" />
+            <item android:drawable="@drawable/splash_frame_dark_3" android:duration="90" />
+            <item android:drawable="@drawable/splash_frame_dark_4" android:duration="90" />
+            <item android:drawable="@drawable/splash_frame_dark_5" android:duration="90" />
+            <item android:drawable="@drawable/splash_frame_dark_6" android:duration="90" />
+            <item android:drawable="@drawable/splash_frame_dark_7" android:duration="90" />
+        </animation-list>
+    </item>
+</layer-list>
