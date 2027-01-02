@@ -38,8 +38,8 @@ android {
         applicationId "com.anglesgirl.co3"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 33
-        // 正式版标识（v1.2.0）：与 v1.1.0 惯例一致，完整版本以 Release 标签为准。
+        versionCode 34
+        // 正式版标识（v1.2.1）：与 v1.2.0 惯例一致，完整版本以 Release 标签为准。
         versionName "1.2.1-ech"
         ndk {
             // Go aar 以 .so 形式进包，需把 abiFilters 与 splits 对齐由 CI 决定；
