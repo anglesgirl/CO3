@@ -11,8 +11,8 @@
         </shape>
     </item>
     <item
-        android:width="180dp"
-        android:height="180dp"
+        android:width="340dp"
+        android:height="340dp"
         android:gravity="center">
         <animation-list
             android:oneshot="false">
